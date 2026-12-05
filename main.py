@@ -6,171 +6,149 @@ import socket
 import ipaddress
 from urllib.parse import urlparse, urljoin
 
+import requests
 import telebot
 import psycopg2
-import requests
 from bs4 import BeautifulSoup
 
+try:
+    from playwright.sync_api import sync_playwright
+    PLAYWRIGHT_AVAILABLE = True
+except ImportError:
+    PLAYWRIGHT_AVAILABLE = False
+
 
 # =========================
-# KONFIGURASI
+# CONFIGURATION
 # =========================
 
-BOT_TOKEN = (
-    os.getenv("BOT_TOKEN")
-    or os.getenv("TELEGRAM_BOT_TOKEN")
-)
-
+TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
-if not BOT_TOKEN:
-    raise RuntimeError(
-        "BOT_TOKEN atau TELEGRAM_BOT_TOKEN belum diatur di Railway."
-    )
+if not TOKEN:
+    raise RuntimeError("Telegram token belum diatur.")
 
 if not DATABASE_URL:
-    raise RuntimeError(
-        "DATABASE_URL belum diatur di Railway."
-    )
+    raise RuntimeError("DATABASE_URL belum diatur.")
 
-bot = telebot.TeleBot(BOT_TOKEN)
+bot = telebot.TeleBot(TOKEN)
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 SuryaAirdropAgent/3.0"
+}
+
+MAX_PAGE_SIZE = 2_000_000
 
 
 # =========================
 # DATABASE
 # =========================
 
-def get_db():
+def db():
     return psycopg2.connect(DATABASE_URL)
 
 
 def init_db():
-    conn = get_db()
+    conn = db()
+    cur = conn.cursor()
 
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS airdrops (
+            id SERIAL PRIMARY KEY,
+            chat_id BIGINT NOT NULL,
+            url TEXT NOT NULL,
+            status TEXT DEFAULT 'Menunggu pemeriksaan',
+            result TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS quest_tasks (
+            id SERIAL PRIMARY KEY,
+            chat_id BIGINT NOT NULL,
+            airdrop_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            task_type TEXT NOT NULL,
+            task_url TEXT,
+            status TEXT DEFAULT 'Belum selesai',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (airdrop_id, title, task_url)
+        )
+    """)
+
+    conn.commit()
+    cur.close()
+    conn.close()
+
+
+def query(sql, params=(), fetch=False):
+    conn = db()
     try:
         cur = conn.cursor()
+        cur.execute(sql, params)
 
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS airdrops (
-                id SERIAL PRIMARY KEY,
-                chat_id BIGINT NOT NULL,
-                url TEXT NOT NULL,
-                status TEXT DEFAULT 'Menunggu pemeriksaan',
-                result TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+        result = cur.fetchall() if fetch else None
 
         conn.commit()
         cur.close()
-
+        return result
     finally:
         conn.close()
 
 
 def save_link(chat_id, url):
-    conn = get_db()
-
+    conn = db()
     try:
         cur = conn.cursor()
-
-        cur.execute(
-            """
+        cur.execute("""
             INSERT INTO airdrops (chat_id, url)
             VALUES (%s, %s)
             RETURNING id
-            """,
-            (chat_id, url)
-        )
+        """, (chat_id, url))
 
         task_id = cur.fetchone()[0]
-
         conn.commit()
         cur.close()
-
         return task_id
-
     finally:
         conn.close()
 
 
-def get_tasks(chat_id):
-    conn = get_db()
+def get_link(chat_id, task_id):
+    rows = query("""
+        SELECT id, url, status
+        FROM airdrops
+        WHERE chat_id = %s AND id = %s
+    """, (chat_id, task_id), True)
 
-    try:
-        cur = conn.cursor()
-
-        cur.execute(
-            """
-            SELECT id, url, status
-            FROM airdrops
-            WHERE chat_id = %s
-            ORDER BY id DESC
-            LIMIT 20
-            """,
-            (chat_id,)
-        )
-
-        rows = cur.fetchall()
-        cur.close()
-
-        return rows
-
-    finally:
-        conn.close()
+    return rows[0] if rows else None
 
 
-def get_task(chat_id, task_id):
-    conn = get_db()
-
-    try:
-        cur = conn.cursor()
-
-        cur.execute(
-            """
-            SELECT id, url, status, result
-            FROM airdrops
-            WHERE chat_id = %s AND id = %s
-            """,
-            (chat_id, task_id)
-        )
-
-        row = cur.fetchone()
-        cur.close()
-
-        return row
-
-    finally:
-        conn.close()
+def save_quest(chat_id, airdrop_id, title, task_type, task_url):
+    query("""
+        INSERT INTO quest_tasks
+        (chat_id, airdrop_id, title, task_type, task_url)
+        VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (airdrop_id, title, task_url)
+        DO NOTHING
+    """, (chat_id, airdrop_id, title, task_type, task_url))
 
 
-def update_task(task_id, status, result):
-    conn = get_db()
-
-    try:
-        cur = conn.cursor()
-
-        cur.execute(
-            """
-            UPDATE airdrops
-            SET status = %s, result = %s
-            WHERE id = %s
-            """,
-            (status, result, task_id)
-        )
-
-        conn.commit()
-        cur.close()
-
-    finally:
-        conn.close()
+def get_quests(chat_id, airdrop_id):
+    return query("""
+        SELECT id, title, task_type, task_url, status
+        FROM quest_tasks
+        WHERE chat_id = %s AND airdrop_id = %s
+        ORDER BY id
+    """, (chat_id, airdrop_id), True)
 
 
 # =========================
-# VALIDASI WEBSITE
+# WEBSITE SECURITY
 # =========================
 
-def valid_public_url(url):
+def valid_url(url):
     try:
         parsed = urlparse(url)
 
@@ -183,13 +161,11 @@ def valid_public_url(url):
         if parsed.username or parsed.password:
             return False
 
-        hostname = parsed.hostname
-
-        if hostname.lower() == "localhost":
+        if parsed.port and not (1 <= parsed.port <= 65535):
             return False
 
         addresses = socket.getaddrinfo(
-            hostname,
+            parsed.hostname,
             parsed.port or (443 if parsed.scheme == "https" else 80),
             type=socket.SOCK_STREAM
         )
@@ -199,7 +175,6 @@ def valid_public_url(url):
 
         for address in addresses:
             ip = ipaddress.ip_address(address[4][0])
-
             if not ip.is_global:
                 return False
 
@@ -210,391 +185,506 @@ def valid_public_url(url):
 
 
 # =========================
-# MENGAMBIL DATA WEBSITE
+# WEBSITE SCANNER
 # =========================
 
-def safe_fetch(url):
+def scan_static(url):
     current = url
 
-    for _ in range(4):
-
-        if not valid_public_url(current):
-            raise ValueError(
-                "Alamat website tidak aman atau tidak valid."
-            )
+    for _ in range(5):
+        if not valid_url(current):
+            raise ValueError("URL tidak aman atau tidak valid.")
 
         response = requests.get(
             current,
-            headers={
-                "User-Agent": "Mozilla/5.0 AirdropChecker/2.0"
-            },
+            headers=HEADERS,
             timeout=(10, 20),
             stream=True,
             allow_redirects=False
         )
 
         try:
-
             if response.status_code in (301, 302, 303, 307, 308):
-
                 location = response.headers.get("Location")
-
                 if not location:
-                    raise ValueError(
-                        "Pengalihan website tidak ditemukan."
-                    )
+                    raise ValueError("Redirect tidak ditemukan.")
 
                 current = urljoin(current, location)
                 continue
 
             if response.status_code >= 400:
                 raise ValueError(
-                    f"Website memberikan status HTTP "
-                    f"{response.status_code}."
+                    f"HTTP {response.status_code}"
                 )
 
             data = bytearray()
 
-            for chunk in response.iter_content(
-                chunk_size=8192
-            ):
+            for chunk in response.iter_content(8192):
+                if chunk:
+                    data.extend(chunk)
 
-                if not chunk:
-                    continue
-
-                data.extend(chunk)
-
-                if len(data) > 2_000_000:
-                    raise ValueError(
-                        "Ukuran halaman terlalu besar."
-                    )
-
-            # Kembalikan bytes yang sudah dibaca.
-            # Jangan membaca response.apparent_encoding
-            # setelah stream dikonsumsi.
+                if len(data) > MAX_PAGE_SIZE:
+                    raise ValueError("Halaman terlalu besar.")
 
             return bytes(data), current
 
         finally:
             response.close()
 
-    raise ValueError(
-        "Terlalu banyak pengalihan website."
-    )
+    raise ValueError("Terlalu banyak redirect.")
+
+
+def scan_javascript(url):
+    if not PLAYWRIGHT_AVAILABLE:
+        return None
+
+    if not valid_url(url):
+        raise ValueError("URL tidak aman.")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            executable_path="/usr/bin/chromium",
+            args=["--no-sandbox"]
+        )
+
+        page = browser.new_page()
+
+        try:
+            page.goto(
+                url,
+                wait_until="domcontentloaded",
+                timeout=30000
+            )
+
+            page.wait_for_timeout(3000)
+
+            title = page.title()
+            text = page.locator("body").inner_text(
+                timeout=10000
+            )
+
+            links = page.locator("a").evaluate_all("""
+                elements => elements.map(a => ({
+                    text: (a.innerText || a.getAttribute('aria-label') || '').trim(),
+                    href: a.href
+                }))
+            """)
+
+            return title, text, links
+
+        finally:
+            browser.close()
 
 
 # =========================
-# ANALISIS AIRDROP
+# QUEST DETECTOR
 # =========================
 
-def analyze_airdrop(url):
+PATTERNS = {
+    "Telegram Join": [
+        "join telegram",
+        "telegram group",
+        "join our telegram",
+        "telegram channel"
+    ],
+    "X Follow": [
+        "follow on x",
+        "follow us on x",
+        "follow twitter",
+        "follow us on twitter"
+    ],
+    "Social Post": [
+        "tweet about",
+        "post on x",
+        "retweet",
+        "repost",
+        "share this post"
+    ],
+    "Website Visit": [
+        "visit website",
+        "visit our website",
+        "explore website",
+        "visit the site"
+    ],
+    "Wallet": [
+        "connect wallet",
+        "connect your wallet"
+    ],
+    "Claim": [
+        "claim reward",
+        "claim token",
+        "claim your reward"
+    ],
+    "Referral": [
+        "invite friends",
+        "refer friends",
+        "referral"
+    ],
+    "Quiz": [
+        "complete quiz",
+        "answer questions",
+        "take the quiz"
+    ]
+}
 
-    html_data, final_url = safe_fetch(url)
+
+def detect_type(text):
+    lower = text.lower()
+
+    for task_type, keywords in PATTERNS.items():
+        if any(word in lower for word in keywords):
+            return task_type
+
+    if "complete" in lower or "quest" in lower:
+        return "Other Quest"
+
+    return None
+
+
+def analyze_page(url):
+    html_data, final_url = scan_static(url)
 
     soup = BeautifulSoup(
         html_data,
         "html.parser"
     )
 
-    for element in soup(
-        ["script", "style", "noscript"]
-    ):
-        element.decompose()
-
     title = (
         soup.title.get_text(" ", strip=True)
-        if soup.title
-        else "Tidak diketahui"
+        if soup.title else "Tidak diketahui"
     )
 
-    description_tag = soup.find(
+    description = soup.find(
         "meta",
-        attrs={
-            "name": re.compile(
-                "^description$",
-                re.I
-            )
-        }
+        attrs={"name": re.compile("^description$", re.I)}
     )
 
-    description = ""
-
-    if description_tag:
-        description = description_tag.get(
-            "content", ""
-        )
-
-    text_content = soup.get_text(
-        " ",
-        strip=True
+    description_text = (
+        description.get("content", "")
+        if description else ""
     )
+
+    static_text = soup.get_text(" ", strip=True)
+
+    links = []
+
+    for a in soup.find_all("a", href=True):
+        label = a.get_text(" ", strip=True)
+        href = urljoin(final_url, a["href"])
+
+        if label and valid_url(href):
+            links.append({
+                "text": label,
+                "href": href
+            })
+
+    js_data = scan_javascript(final_url)
+
+    if js_data:
+        js_title, js_text, js_links = js_data
+
+        if js_title:
+            title = js_title
+
+        if js_text:
+            static_text += " " + js_text
+
+        links.extend(js_links)
 
     content = (
         title + " " +
-        description + " " +
-        text_content
-    ).lower()
-
-    keywords = [
-        "airdrop",
-        "claim",
-        "token",
-        "reward",
-        "points",
-        "quest",
-        "campaign",
-        "wallet",
-        "referral",
-        "testnet"
-    ]
-
-    found = [
-        word
-        for word in keywords
-        if word in content
-    ]
-
-    warning_words = [
-        "deposit",
-        "pay now",
-        "purchase ticket",
-        "buy ticket",
-        "gambling",
-        "lottery",
-        "seed phrase",
-        "private key"
-    ]
-
-    warnings = [
-        word
-        for word in warning_words
-        if word in content
-    ]
-
-    result = (
-        f"Judul: {title}\n"
-        f"URL akhir: {final_url}\n"
-        f"Kata kunci ditemukan: "
-        f"{', '.join(found) if found else 'Tidak ada'}\n"
-        f"Indikasi risiko: "
-        f"{', '.join(warnings) if warnings else 'Tidak terdeteksi dari teks halaman'}\n\n"
-        "Catatan: Ini pemeriksaan awal berdasarkan "
-        "teks website, bukan jaminan keamanan "
-        "atau keaslian airdrop."
+        description_text + " " +
+        static_text
     )
 
-    if warnings:
-        status = "Perlu pemeriksaan manual"
+    return {
+        "title": title,
+        "url": final_url,
+        "content": content,
+        "links": links
+    }
 
-    elif found:
-        status = "Indikasi airdrop ditemukan"
 
-    else:
-        status = "Belum teridentifikasi"
+def extract_quests(page):
+    found = []
 
-    return status, result
+    for link in page["links"]:
+        label = link["text"].strip()
+
+        if len(label) < 3:
+            continue
+
+        task_type = detect_type(label)
+
+        if task_type:
+            found.append({
+                "title": label[:200],
+                "type": task_type,
+                "url": link["href"]
+            })
+
+    lines = re.split(r"[\n\r]+", page["content"])
+
+    for line in lines:
+        line = line.strip()
+
+        if len(line) < 5 or len(line) > 200:
+            continue
+
+        task_type = detect_type(line)
+
+        if task_type:
+            found.append({
+                "title": line,
+                "type": task_type,
+                "url": page["url"]
+            })
+
+    unique = {}
+
+    for item in found:
+        key = (
+            item["title"].lower(),
+            item["url"]
+        )
+        unique[key] = item
+
+    return list(unique.values())[:50]
 
 
 # =========================
-# PERINTAH START
+# TELEGRAM COMMANDS
 # =========================
 
 @bot.message_handler(commands=["start"])
 def start(message):
-
     bot.reply_to(
         message,
-        "🤖 Surya Airdrop Agent aktif.\n\n"
-        "Kirim link airdrop untuk disimpan "
-        "dan diperiksa.\n\n"
-        "Perintah:\n"
-        "/start - Memulai bot\n"
-        "/status - Melihat status bot\n"
-        "/queue - Melihat daftar link\n"
-        "/check ID - Memeriksa link berdasarkan ID\n\n"
-        "Bot melakukan pemeriksaan awal website. "
-        "Bot tidak akan meminta seed phrase, "
-        "private key, atau OTP."
+        "🤖 SURYA AIRDROP AGENT V3\n\n"
+        "Kirim link airdrop untuk dianalisis.\n\n"
+        "/status - Status bot\n"
+        "/queue - Daftar airdrop\n"
+        "/scan ID - Scan quest\n"
+        "/tasks ID - Daftar pekerjaan\n"
+        "/done ID - Tandai quest selesai\n\n"
+        "Bot membantu mengelola quest. "
+        "Tindakan akun pribadi tetap memerlukan "
+        "persetujuan dan verifikasi pengguna."
     )
 
 
-# =========================
-# STATUS BOT
-# =========================
-
 @bot.message_handler(commands=["status"])
 def status(message):
-
     try:
-        conn = get_db()
-        conn.close()
+        query("SELECT 1")
+        browser = (
+            "Tersedia"
+            if PLAYWRIGHT_AVAILABLE
+            else "Tidak tersedia"
+        )
 
         bot.reply_to(
             message,
-            "🟢 Surya Airdrop Agent berjalan.\n"
-            "Database: Terhubung."
+            "🟢 Agent aktif\n"
+            "Database: Terhubung\n"
+            f"Playwright: {browser}"
         )
 
     except Exception as error:
-
         bot.reply_to(
             message,
-            f"🔴 Database bermasalah: {error}"
+            f"Database error: {error}"
         )
 
-
-# =========================
-# DAFTAR LINK
-# =========================
 
 @bot.message_handler(commands=["queue"])
 def queue(message):
+    rows = query("""
+        SELECT id, url, status
+        FROM airdrops
+        WHERE chat_id = %s
+        ORDER BY id DESC
+        LIMIT 20
+    """, (message.chat.id,), True)
 
-    try:
+    if not rows:
+        bot.reply_to(message, "Belum ada link.")
+        return
 
-        tasks = get_tasks(message.chat.id)
+    output = "📋 DAFTAR AIRDROP\n\n"
 
-        if not tasks:
-            bot.reply_to(
-                message,
-                "Belum ada link airdrop."
-            )
-            return
-
-        output = "📋 Daftar link airdrop:\n\n"
-
-        for task_id, url, task_status in tasks:
-
-            output += (
-                f"#{task_id}\n"
-                f"Link: {url}\n"
-                f"Status: {task_status}\n\n"
-            )
-
-        bot.reply_to(
-            message,
-            output
+    for task_id, url, status_text in rows:
+        output += (
+            f"#{task_id}\n"
+            f"{url}\n"
+            f"Status: {status_text}\n\n"
         )
 
-    except Exception as error:
-
-        bot.reply_to(
-            message,
-            f"Terjadi kesalahan: {error}"
-        )
+    bot.reply_to(message, output[:4000])
 
 
-# =========================
-# PEMERIKSAAN LINK
-# =========================
-
-@bot.message_handler(commands=["check"])
-def check(message):
-
+@bot.message_handler(commands=["scan"])
+def scan_command(message):
     parts = message.text.split()
 
     if len(parts) != 2 or not parts[1].isdigit():
+        bot.reply_to(message, "Gunakan /scan ID")
+        return
 
+    airdrop_id = int(parts[1])
+
+    link = get_link(message.chat.id, airdrop_id)
+
+    if not link:
+        bot.reply_to(message, "ID tidak ditemukan.")
+        return
+
+    bot.reply_to(
+        message,
+        "🔍 Sedang membaca website dan quest..."
+    )
+
+    try:
+        page = analyze_page(link[1])
+        quests = extract_quests(page)
+
+        for item in quests:
+            save_quest(
+                message.chat.id,
+                airdrop_id,
+                item["title"],
+                item["type"],
+                item["url"]
+            )
+
+        query("""
+            UPDATE airdrops
+            SET status = %s, result = %s
+            WHERE id = %s AND chat_id = %s
+        """, (
+            "Quest ditemukan" if quests else "Quest belum terdeteksi",
+            f"Judul: {page['title']}\nQuest ditemukan: {len(quests)}",
+            airdrop_id,
+            message.chat.id
+        ))
+
+        bot.send_message(
+            message.chat.id,
+            f"📊 HASIL SCAN #{airdrop_id}\n\n"
+            f"Website: {page['title']}\n"
+            f"Quest ditemukan: {len(quests)}\n\n"
+            f"Ketik /tasks {airdrop_id} untuk melihat pekerjaan."
+        )
+
+    except Exception as error:
+        bot.send_message(
+            message.chat.id,
+            f"❌ Scan gagal:\n{str(error)[:1000]}"
+        )
+
+
+@bot.message_handler(commands=["tasks"])
+def tasks_command(message):
+    parts = message.text.split()
+
+    if len(parts) != 2 or not parts[1].isdigit():
+        bot.reply_to(message, "Gunakan /tasks ID")
+        return
+
+    airdrop_id = int(parts[1])
+
+    if not get_link(message.chat.id, airdrop_id):
+        bot.reply_to(message, "ID tidak ditemukan.")
+        return
+
+    rows = get_quests(message.chat.id, airdrop_id)
+
+    if not rows:
         bot.reply_to(
             message,
-            "Gunakan format: /check ID"
+            "Belum ada quest. Jalankan /scan ID dahulu."
         )
+        return
+
+    output = f"📝 DAFTAR QUEST #{airdrop_id}\n\n"
+
+    for task_id, title, task_type, task_url, task_status in rows:
+        output += (
+            f"ID: {task_id}\n"
+            f"Tugas: {title}\n"
+            f"Jenis: {task_type}\n"
+            f"Status: {task_status}\n"
+            f"Link: {task_url}\n\n"
+        )
+
+    bot.reply_to(message, output[:4000])
+
+
+@bot.message_handler(commands=["done"])
+def done_command(message):
+    parts = message.text.split()
+
+    if len(parts) != 2 or not parts[1].isdigit():
+        bot.reply_to(message, "Gunakan /done ID_QUEST")
         return
 
     task_id = int(parts[1])
 
-    try:
+    rows = query("""
+        SELECT id
+        FROM quest_tasks
+        WHERE id = %s AND chat_id = %s
+    """, (task_id, message.chat.id), True)
 
-        task = get_task(
-            message.chat.id,
-            task_id
-        )
+    if not rows:
+        bot.reply_to(message, "Quest tidak ditemukan.")
+        return
 
-        if not task:
+    query("""
+        UPDATE quest_tasks
+        SET status = 'Selesai (dikonfirmasi pengguna)'
+        WHERE id = %s AND chat_id = %s
+    """, (task_id, message.chat.id))
 
-            bot.reply_to(
-                message,
-                "ID link tidak ditemukan."
-            )
-            return
-
-        bot.reply_to(
-            message,
-            "🔎 Sedang memeriksa website..."
-        )
-
-        try:
-
-            task_status, result = analyze_airdrop(
-                task[1]
-            )
-
-            update_task(
-                task_id,
-                task_status,
-                result
-            )
-
-            bot.send_message(
-                message.chat.id,
-                f"📊 HASIL PEMERIKSAAN #{task_id}\n\n"
-                f"Status: {task_status}\n\n"
-                f"{result}"
-            )
-
-        except Exception as error:
-
-            update_task(
-                task_id,
-                "Gagal diperiksa",
-                str(error)
-            )
-
-            bot.send_message(
-                message.chat.id,
-                f"❌ Pemeriksaan gagal:\n{error}"
-            )
-
-    except Exception as error:
-
-        bot.reply_to(
-            message,
-            f"Terjadi kesalahan: {error}"
-        )
+    bot.reply_to(
+        message,
+        "✅ Status quest dicatat selesai.\n"
+        "Pastikan platform airdrop sudah memverifikasi tugas tersebut."
+    )
 
 
 # =========================
-# MENERIMA LINK OTOMATIS
+# RECEIVE AIRDROP LINKS
 # =========================
 
 @bot.message_handler(
-    func=lambda message: True,
+    func=lambda m: True,
     content_types=["text"]
 )
 def receive_link(message):
-
-    text = message.text.strip()
-
     match = re.search(
         r"https?://\S+",
-        text
+        message.text
     )
 
     if not match:
-
         bot.reply_to(
             message,
-            "Kirim link website airdrop "
-            "yang ingin diperiksa."
+            "Kirim link airdrop yang ingin dianalisis."
         )
         return
 
-    url = match.group(0).rstrip(
-        ".,!?)]}"
-    )
+    url = match.group(0).rstrip(".,!?)]}")
+
+    if not valid_url(url):
+        bot.reply_to(
+            message,
+            "Link tidak valid atau alamatnya tidak aman."
+        )
+        return
 
     try:
-
         task_id = save_link(
             message.chat.id,
             url
@@ -602,49 +692,35 @@ def receive_link(message):
 
         bot.reply_to(
             message,
-            f"✅ Link berhasil disimpan.\n\n"
+            f"✅ Link disimpan.\n\n"
             f"ID: #{task_id}\n"
-            f"Link: {url}\n"
-            f"Status: Menunggu pemeriksaan\n\n"
-            f"Ketik /check {task_id} "
-            f"untuk memeriksanya."
+            f"Link: {url}\n\n"
+            f"Ketik /scan {task_id} untuk membaca quest."
         )
 
     except Exception as error:
-
         bot.reply_to(
             message,
-            f"Gagal menyimpan link: {error}"
+            f"Gagal menyimpan: {error}"
         )
 
 
 # =========================
-# MENJALANKAN BOT
+# START BOT
 # =========================
 
 if __name__ == "__main__":
-
     init_db()
 
-    print(
-        "Surya Airdrop Agent berjalan..."
-    )
+    print("Surya Airdrop Agent V3 aktif.")
 
     while True:
-
         try:
-
             bot.infinity_polling(
                 timeout=30,
                 long_polling_timeout=30
             )
-
         except Exception as error:
-
-            print(
-                "Bot error:",
-                error
-            )
-
+            print("Bot error:", error)
             time.sleep(5)
-            
+    
