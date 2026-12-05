@@ -152,10 +152,10 @@ def safe_fetch(url):
                 response.close()
                 raise ValueError("Ukuran halaman terlalu besar.")
 
-        encoding = response.encoding or "utf-8"
-        response.close()
+ encoding = response.apparent_encoding or "utf-8"
+response.close()
 
-        return data.decode(encoding, errors="replace"), current
+return data.decode(encoding, errors="replace"), current
 
     raise ValueError("Terlalu banyak pengalihan website.")
 
