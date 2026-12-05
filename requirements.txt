@@ -1,2 +1,4 @@
-pyTelegramBotAPI==4.29.1
-psycopg2-binary>=2.9,<3
+pyTelegramBotAPI
+psycopg2-binary
+requests
+beautifulsoup4
