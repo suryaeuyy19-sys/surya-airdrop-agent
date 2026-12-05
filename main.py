@@ -757,4 +757,4 @@ def inspect_airdrop(url):
         parser.feed(page.text[:400000])
 
         title = clean(" ".join(parser.title_parts)) or "Tidak ditemukan"
-        description = clean(parser.description) or "
+        description = clean(parser.description) or ""
