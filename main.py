@@ -13,31 +13,28 @@ from bs4 import BeautifulSoup
 
 try:
     from playwright.sync_api import sync_playwright
-    PLAYWRIGHT_AVAILABLE = True
 except ImportError:
-    PLAYWRIGHT_AVAILABLE = False
+    sync_playwright = None
 
 
 # =========================
-# CONFIGURATION
+# CONFIG
 # =========================
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
-if not TOKEN:
-    raise RuntimeError("Telegram token belum diatur.")
-
-if not DATABASE_URL:
-    raise RuntimeError("DATABASE_URL belum diatur.")
+if not TOKEN or not DATABASE_URL:
+    raise RuntimeError("BOT_TOKEN atau DATABASE_URL belum diatur.")
 
 bot = telebot.TeleBot(TOKEN)
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 SuryaAirdropAgent/3.0"
+    "User-Agent": "Mozilla/5.0 (compatible; SuryaAirdropAgent/4.0)"
 }
 
 MAX_PAGE_SIZE = 2_000_000
+MAX_REDIRECTS = 5
 
 
 # =========================
@@ -45,14 +42,34 @@ MAX_PAGE_SIZE = 2_000_000
 # =========================
 
 def db():
-    return psycopg2.connect(DATABASE_URL)
+    return psycopg2.connect(
+        DATABASE_URL,
+        connect_timeout=10,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=3,
+        application_name="Sagentdrop"
+    )
+
+
+def query(sql, params=(), fetch=False):
+    conn = db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            result = cur.fetchall() if fetch else None
+        conn.commit()
+        return result
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db():
-    conn = db()
-    cur = conn.cursor()
-
-    cur.execute("""
+    query("""
         CREATE TABLE IF NOT EXISTS airdrops (
             id SERIAL PRIMARY KEY,
             chat_id BIGINT NOT NULL,
@@ -63,7 +80,7 @@ def init_db():
         )
     """)
 
-    cur.execute("""
+    query("""
         CREATE TABLE IF NOT EXISTS quest_tasks (
             id SERIAL PRIMARY KEY,
             chat_id BIGINT NOT NULL,
@@ -77,51 +94,22 @@ def init_db():
         )
     """)
 
-    conn.commit()
-    cur.close()
-    conn.close()
-
-
-def query(sql, params=(), fetch=False):
-    conn = db()
-    try:
-        cur = conn.cursor()
-        cur.execute(sql, params)
-
-        result = cur.fetchall() if fetch else None
-
-        conn.commit()
-        cur.close()
-        return result
-    finally:
-        conn.close()
-
 
 def save_link(chat_id, url):
-    conn = db()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT INTO airdrops (chat_id, url)
-            VALUES (%s, %s)
-            RETURNING id
-        """, (chat_id, url))
-
-        task_id = cur.fetchone()[0]
-        conn.commit()
-        cur.close()
-        return task_id
-    finally:
-        conn.close()
+    rows = query("""
+        INSERT INTO airdrops (chat_id, url)
+        VALUES (%s, %s)
+        RETURNING id
+    """, (chat_id, url), True)
+    return rows[0][0]
 
 
-def get_link(chat_id, task_id):
+def get_link(chat_id, airdrop_id):
     rows = query("""
         SELECT id, url, status
         FROM airdrops
         WHERE chat_id = %s AND id = %s
-    """, (chat_id, task_id), True)
-
+    """, (chat_id, airdrop_id), True)
     return rows[0] if rows else None
 
 
@@ -131,7 +119,7 @@ def save_quest(chat_id, airdrop_id, title, task_type, task_url):
         (chat_id, airdrop_id, title, task_type, task_url)
         VALUES (%s, %s, %s, %s, %s)
         ON CONFLICT (airdrop_id, title, task_url)
-        DO NOTHING
+        DO UPDATE SET task_type = EXCLUDED.task_type
     """, (chat_id, airdrop_id, title, task_type, task_url))
 
 
@@ -145,7 +133,7 @@ def get_quests(chat_id, airdrop_id):
 
 
 # =========================
-# WEBSITE SECURITY
+# URL SECURITY
 # =========================
 
 def valid_url(url):
@@ -185,20 +173,20 @@ def valid_url(url):
 
 
 # =========================
-# WEBSITE SCANNER
+# WEBSITE READER
 # =========================
 
 def scan_static(url):
     current = url
 
-    for _ in range(5):
+    for _ in range(MAX_REDIRECTS + 1):
         if not valid_url(current):
             raise ValueError("URL tidak aman atau tidak valid.")
 
         response = requests.get(
             current,
             headers=HEADERS,
-            timeout=(10, 20),
+            timeout=(15, 30),
             stream=True,
             allow_redirects=False
         )
@@ -207,15 +195,16 @@ def scan_static(url):
             if response.status_code in (301, 302, 303, 307, 308):
                 location = response.headers.get("Location")
                 if not location:
-                    raise ValueError("Redirect tidak ditemukan.")
+                    raise ValueError("Redirect tidak memiliki tujuan.")
 
                 current = urljoin(current, location)
                 continue
 
-            if response.status_code >= 400:
-                raise ValueError(
-                    f"HTTP {response.status_code}"
-                )
+            response.raise_for_status()
+
+            content_type = response.headers.get("Content-Type", "")
+            if "text/html" not in content_type.lower():
+                raise ValueError("Website tidak mengirim halaman HTML.")
 
             data = bytearray()
 
@@ -224,7 +213,7 @@ def scan_static(url):
                     data.extend(chunk)
 
                 if len(data) > MAX_PAGE_SIZE:
-                    raise ValueError("Halaman terlalu besar.")
+                    raise ValueError("Ukuran halaman terlalu besar.")
 
             return bytes(data), current
 
@@ -235,46 +224,50 @@ def scan_static(url):
 
 
 def scan_javascript(url):
-    if not PLAYWRIGHT_AVAILABLE:
+    if sync_playwright is None:
         return None
 
     if not valid_url(url):
         raise ValueError("URL tidak aman.")
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            executable_path="/usr/bin/chromium",
-            args=["--no-sandbox"]
-        )
+    browser = None
 
-        page = browser.new_page()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
 
-        try:
             page.goto(
                 url,
                 wait_until="domcontentloaded",
                 timeout=30000
             )
 
-            page.wait_for_timeout(3000)
+            page.wait_for_timeout(2500)
 
             title = page.title()
-            text = page.locator("body").inner_text(
-                timeout=10000
-            )
+            text = page.locator("body").inner_text(timeout=10000)
 
             links = page.locator("a").evaluate_all("""
                 elements => elements.map(a => ({
-                    text: (a.innerText || a.getAttribute('aria-label') || '').trim(),
+                    text: (a.innerText ||
+                           a.getAttribute('aria-label') || '').trim(),
                     href: a.href
                 }))
             """)
 
             return title, text, links
 
-        finally:
-            browser.close()
+    except Exception as error:
+        print("JavaScript scan warning:", error)
+        return None
+
+    finally:
+        if browser:
+            try:
+                browser.close()
+            except Exception:
+                pass
 
 
 # =========================
@@ -283,54 +276,45 @@ def scan_javascript(url):
 
 PATTERNS = {
     "Telegram Join": [
-        "join telegram",
-        "telegram group",
-        "join our telegram",
-        "telegram channel"
+        "join telegram", "telegram group",
+        "join our telegram", "telegram channel"
     ],
     "X Follow": [
-        "follow on x",
-        "follow us on x",
-        "follow twitter",
-        "follow us on twitter"
+        "follow on x", "follow us on x",
+        "follow twitter", "follow us on twitter"
     ],
     "Social Post": [
-        "tweet about",
-        "post on x",
-        "retweet",
-        "repost",
-        "share this post"
+        "tweet about", "post on x",
+        "retweet", "repost", "share this post"
     ],
     "Website Visit": [
-        "visit website",
-        "visit our website",
-        "explore website",
-        "visit the site"
+        "visit website", "visit our website",
+        "explore website", "visit the site"
     ],
     "Wallet": [
-        "connect wallet",
-        "connect your wallet"
+        "connect wallet", "connect your wallet"
     ],
     "Claim": [
-        "claim reward",
-        "claim token",
+        "claim reward", "claim token",
         "claim your reward"
     ],
     "Referral": [
-        "invite friends",
-        "refer friends",
-        "referral"
+        "invite friends", "refer friends", "referral"
     ],
     "Quiz": [
-        "complete quiz",
-        "answer questions",
-        "take the quiz"
+        "complete quiz", "answer questions", "take the quiz"
+    ],
+    "Discord Join": [
+        "join discord", "discord server"
+    ],
+    "Daily Check-in": [
+        "daily check", "daily login", "check in daily"
     ]
 }
 
 
 def detect_type(text):
-    lower = text.lower()
+    lower = re.sub(r"\s+", " ", text.lower())
 
     for task_type, keywords in PATTERNS.items():
         if any(word in lower for word in keywords):
@@ -345,10 +329,7 @@ def detect_type(text):
 def analyze_page(url):
     html_data, final_url = scan_static(url)
 
-    soup = BeautifulSoup(
-        html_data,
-        "html.parser"
-    )
+    soup = BeautifulSoup(html_data, "html.parser")
 
     title = (
         soup.title.get_text(" ", strip=True)
@@ -365,7 +346,18 @@ def analyze_page(url):
         if description else ""
     )
 
-    static_text = soup.get_text(" ", strip=True)
+    # Ambil teks dari elemen yang berpotensi berisi tugas.
+    blocks = []
+
+    for element in soup.find_all([
+        "h1", "h2", "h3", "h4",
+        "p", "button", "a", "li",
+        "label", "article"
+    ]):
+        text = element.get_text(" ", strip=True)
+
+        if text and len(text) >= 3:
+            blocks.append(text)
 
     links = []
 
@@ -373,12 +365,15 @@ def analyze_page(url):
         label = a.get_text(" ", strip=True)
         href = urljoin(final_url, a["href"])
 
-        if label and valid_url(href):
+        if label and len(label) >= 3:
             links.append({
                 "text": label,
                 "href": href
             })
 
+    static_text = "\n".join(blocks)
+
+    # Coba baca konten JavaScript jika tersedia.
     js_data = scan_javascript(final_url)
 
     if js_data:
@@ -388,13 +383,15 @@ def analyze_page(url):
             title = js_title
 
         if js_text:
-            static_text += " " + js_text
+            static_text += "\n" + js_text
 
-        links.extend(js_links)
+        for item in js_links:
+            if item.get("text") and item.get("href"):
+                links.append(item)
 
     content = (
-        title + " " +
-        description_text + " " +
+        title + "\n" +
+        description_text + "\n" +
         static_text
     )
 
@@ -411,8 +408,9 @@ def extract_quests(page):
 
     for link in page["links"]:
         label = link["text"].strip()
+        href = link["href"]
 
-        if len(label) < 3:
+        if len(label) < 3 or not valid_url(href):
             continue
 
         task_type = detect_type(label)
@@ -421,13 +419,11 @@ def extract_quests(page):
             found.append({
                 "title": label[:200],
                 "type": task_type,
-                "url": link["href"]
+                "url": href
             })
 
-    lines = re.split(r"[\n\r]+", page["content"])
-
-    for line in lines:
-        line = line.strip()
+    for line in re.split(r"[\n\r]+", page["content"]):
+        line = re.sub(r"\s+", " ", line).strip()
 
         if len(line) < 5 or len(line) > 200:
             continue
@@ -461,16 +457,16 @@ def extract_quests(page):
 def start(message):
     bot.reply_to(
         message,
-        "🤖 SURYA AIRDROP AGENT V3\n\n"
-        "Kirim link airdrop untuk dianalisis.\n\n"
+        "🤖 SAGENTDROP V4 AKTIF\n\n"
+        "Kirim link airdrop untuk disimpan.\n\n"
         "/status - Status bot\n"
         "/queue - Daftar airdrop\n"
-        "/scan ID - Scan quest\n"
-        "/tasks ID - Daftar pekerjaan\n"
-        "/done ID - Tandai quest selesai\n\n"
-        "Bot membantu mengelola quest. "
-        "Tindakan akun pribadi tetap memerlukan "
-        "persetujuan dan verifikasi pengguna."
+        "/scan ID - Scan website\n"
+        "/tasks ID - Daftar quest\n"
+        "/done ID_QUEST - Catat quest selesai\n\n"
+        "Bot membaca dan mengelola quest. "
+        "Pengerjaan tindakan akun dan verifikasi "
+        "tetap memerlukan persetujuan pengguna."
     )
 
 
@@ -478,24 +474,14 @@ def start(message):
 def status(message):
     try:
         query("SELECT 1")
-        browser = (
-            "Tersedia"
-            if PLAYWRIGHT_AVAILABLE
-            else "Tidak tersedia"
-        )
-
         bot.reply_to(
             message,
             "🟢 Agent aktif\n"
             "Database: Terhubung\n"
-            f"Playwright: {browser}"
+            f"Playwright: {'Tersedia' if sync_playwright else 'Tidak tersedia'}"
         )
-
     except Exception as error:
-        bot.reply_to(
-            message,
-            f"Database error: {error}"
-        )
+        bot.reply_to(message, f"Database error: {error}")
 
 
 @bot.message_handler(commands=["queue"])
@@ -509,14 +495,14 @@ def queue(message):
     """, (message.chat.id,), True)
 
     if not rows:
-        bot.reply_to(message, "Belum ada link.")
+        bot.reply_to(message, "Belum ada link airdrop.")
         return
 
     output = "📋 DAFTAR AIRDROP\n\n"
 
-    for task_id, url, status_text in rows:
+    for airdrop_id, url, status_text in rows:
         output += (
-            f"#{task_id}\n"
+            f"#{airdrop_id}\n"
             f"{url}\n"
             f"Status: {status_text}\n\n"
         )
@@ -533,17 +519,13 @@ def scan_command(message):
         return
 
     airdrop_id = int(parts[1])
-
     link = get_link(message.chat.id, airdrop_id)
 
     if not link:
-        bot.reply_to(message, "ID tidak ditemukan.")
+        bot.reply_to(message, "ID airdrop tidak ditemukan.")
         return
 
-    bot.reply_to(
-        message,
-        "🔍 Sedang membaca website dan quest..."
-    )
+    bot.reply_to(message, "🔍 Sedang membaca website...")
 
     try:
         page = analyze_page(link[1])
@@ -558,13 +540,19 @@ def scan_command(message):
                 item["url"]
             )
 
+        status_text = (
+            "Quest ditemukan" if quests
+            else "Quest belum terdeteksi"
+        )
+
         query("""
             UPDATE airdrops
             SET status = %s, result = %s
             WHERE id = %s AND chat_id = %s
         """, (
-            "Quest ditemukan" if quests else "Quest belum terdeteksi",
-            f"Judul: {page['title']}\nQuest ditemukan: {len(quests)}",
+            status_text,
+            f"Website: {page['title']}\n"
+            f"Quest terdeteksi: {len(quests)}",
             airdrop_id,
             message.chat.id
         ))
@@ -573,11 +561,24 @@ def scan_command(message):
             message.chat.id,
             f"📊 HASIL SCAN #{airdrop_id}\n\n"
             f"Website: {page['title']}\n"
-            f"Quest ditemukan: {len(quests)}\n\n"
-            f"Ketik /tasks {airdrop_id} untuk melihat pekerjaan."
+            f"Quest terdeteksi: {len(quests)}\n\n"
+            f"Ketik /tasks {airdrop_id} untuk melihat hasil."
         )
 
     except Exception as error:
+        try:
+            query("""
+                UPDATE airdrops
+                SET status = 'Gagal diperiksa', result = %s
+                WHERE id = %s AND chat_id = %s
+            """, (
+                str(error)[:1000],
+                airdrop_id,
+                message.chat.id
+            ))
+        except Exception:
+            pass
+
         bot.send_message(
             message.chat.id,
             f"❌ Scan gagal:\n{str(error)[:1000]}"
@@ -595,7 +596,7 @@ def tasks_command(message):
     airdrop_id = int(parts[1])
 
     if not get_link(message.chat.id, airdrop_id):
-        bot.reply_to(message, "ID tidak ditemukan.")
+        bot.reply_to(message, "ID airdrop tidak ditemukan.")
         return
 
     rows = get_quests(message.chat.id, airdrop_id)
@@ -607,11 +608,11 @@ def tasks_command(message):
         )
         return
 
-    output = f"📝 DAFTAR QUEST #{airdrop_id}\n\n"
+    output = f"📝 DAFTAR QUEST AIRDROP #{airdrop_id}\n\n"
 
     for task_id, title, task_type, task_url, task_status in rows:
         output += (
-            f"ID: {task_id}\n"
+            f"Quest ID: {task_id}\n"
             f"Tugas: {title}\n"
             f"Jenis: {task_type}\n"
             f"Status: {task_status}\n"
@@ -629,33 +630,33 @@ def done_command(message):
         bot.reply_to(message, "Gunakan /done ID_QUEST")
         return
 
-    task_id = int(parts[1])
+    quest_id = int(parts[1])
 
     rows = query("""
-        SELECT id
-        FROM quest_tasks
-        WHERE id = %s AND chat_id = %s
-    """, (task_id, message.chat.id), True)
-
-    if not rows:
-        bot.reply_to(message, "Quest tidak ditemukan.")
-        return
-
-    query("""
         UPDATE quest_tasks
         SET status = 'Selesai (dikonfirmasi pengguna)'
         WHERE id = %s AND chat_id = %s
-    """, (task_id, message.chat.id))
+        RETURNING title
+    """, (quest_id, message.chat.id), True)
+
+    if not rows:
+        bot.reply_to(
+            message,
+            "Quest tidak ditemukan. Gunakan ID Quest dari /tasks."
+        )
+        return
 
     bot.reply_to(
         message,
-        "✅ Status quest dicatat selesai.\n"
-        "Pastikan platform airdrop sudah memverifikasi tugas tersebut."
+        "✅ Status berhasil dicatat.\n\n"
+        f"Quest: {rows[0][0]}\n\n"
+        "Pastikan tugas benar-benar sudah dikerjakan "
+        "dan diverifikasi oleh platform."
     )
 
 
 # =========================
-# RECEIVE AIRDROP LINKS
+# RECEIVE LINKS
 # =========================
 
 @bot.message_handler(
@@ -663,10 +664,7 @@ def done_command(message):
     content_types=["text"]
 )
 def receive_link(message):
-    match = re.search(
-        r"https?://\S+",
-        message.text
-    )
+    match = re.search(r"https?://\S+", message.text)
 
     if not match:
         bot.reply_to(
@@ -678,41 +676,32 @@ def receive_link(message):
     url = match.group(0).rstrip(".,!?)]}")
 
     if not valid_url(url):
-        bot.reply_to(
-            message,
-            "Link tidak valid atau alamatnya tidak aman."
-        )
+        bot.reply_to(message, "Link tidak valid atau tidak aman.")
         return
 
     try:
-        task_id = save_link(
-            message.chat.id,
-            url
-        )
+        airdrop_id = save_link(message.chat.id, url)
 
         bot.reply_to(
             message,
-            f"✅ Link disimpan.\n\n"
-            f"ID: #{task_id}\n"
+            f"✅ Link berhasil disimpan.\n\n"
+            f"ID: #{airdrop_id}\n"
             f"Link: {url}\n\n"
-            f"Ketik /scan {task_id} untuk membaca quest."
+            f"Ketik /scan {airdrop_id} untuk memindai."
         )
 
     except Exception as error:
-        bot.reply_to(
-            message,
-            f"Gagal menyimpan: {error}"
-        )
+        bot.reply_to(message, f"Gagal menyimpan: {error}")
 
 
 # =========================
-# START BOT
+# RUN BOT
 # =========================
 
 if __name__ == "__main__":
     init_db()
 
-    print("Surya Airdrop Agent V3 aktif.")
+    print("Sagentdrop V4 aktif.")
 
     while True:
         try:
@@ -723,4 +712,4 @@ if __name__ == "__main__":
         except Exception as error:
             print("Bot error:", error)
             time.sleep(5)
-    
+        
