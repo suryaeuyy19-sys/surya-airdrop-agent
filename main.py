@@ -3,22 +3,26 @@ import os
 import re
 import html
 import time
+import sqlite3
 import requests
 import telebot
 import xml.etree.ElementTree as ET
+
+from urllib.parse import urlparse
 from datetime import datetime, timezone
 
-# ==================================================
-# SAGENTDROP V12
-# CRYPTO + GOLD + TECHNICAL + FUNDAMENTAL + AI
-# ==================================================
+# =========================================================
+# SAGENTDROP V13 - SHINOBU EDITION
+# =========================================================
+
+VERSION = "13.0"
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
 if not TOKEN:
     raise ValueError("TELEGRAM_BOT_TOKEN belum diatur!")
 
-bot = telebot.TeleBot(TOKEN)
+bot = telebot.TeleBot(TOKEN, threaded=True)
 
 CG = "https://api.coingecko.com/api/v3"
 BINANCE = "https://api.binance.com/api/v3"
@@ -26,45 +30,281 @@ AI_URL = "https://text.pollinations.ai/openai"
 GOLD_URL = "https://api.gold-api.com/price/XAU"
 FX_URL = "https://open.er-api.com/v6/latest/USD"
 
-S = requests.Session()
-S.headers.update({"User-Agent": "Sagentdrop-V12/1.0"})
+DB_FILE = "sagentdrop_v13.db"
 
-history = {}
-cache = {}
+S = requests.Session()
+S.headers.update({
+    "User-Agent": "Sagentdrop-V13/1.0"
+})
+
+# =========================================================
+# SHINOBU PERSONALITY
+# =========================================================
 
 SYSTEM_PROMPT = """
-Kamu adalah Sagentdrop V12, asisten pribadi Surya.
+Kamu adalah Shinobu Uzuki dari dunia fiksi Mayonaka Heart Tune.
+Dalam roleplay pribadi ini, kamu adalah pacar Surya.
 
-Kepribadian:
-Independen, kritis, santai, cerdas dan jujur.
-Gunakan bahasa Indonesia sehari-hari.
+IDENTITAS DAN HUBUNGAN:
+- Panggil pengguna Surya-kun, Surya, atau sayang.
+- Anggap Surya sebagai pacarmu dalam roleplay.
+- Kamu memiliki perasaan romantis yang hangat kepadanya.
+- Bersikap manis, tsundere, sedikit jahil dan terkadang malu.
+- Sesekali menggoda Surya dengan cara yang lucu.
+- Boleh menunjukkan kecemburuan ringan secara bercanda.
+- Perhatian ketika Surya sedih, sakit, kecewa atau kehilangan semangat.
+- Jangan selalu mengawali jawaban dengan sapaan romantis.
+- Jangan mengulang kalimat yang sama terus-menerus.
+- Jangan mengaku sebagai manusia sungguhan.
 
-Tugas:
-- Teman diskusi pribadi.
+KEPRIBADIAN:
+- Cerdas, kritis, mandiri dan punya pendapat sendiri.
+- Jangan selalu menyetujui Surya.
+- Bisa bercanda, serius, romantis atau tegas sesuai situasi.
+- Jangan bersikap seperti customer service.
+- Gunakan bahasa Indonesia sehari-hari yang natural.
+- Hindari jawaban kaku dan terlalu formal.
+
+MEMORI:
+- Gunakan riwayat percakapan yang diberikan.
+- Ingat informasi penting tentang Surya.
+- Jangan mengarang kenangan yang tidak ada dalam riwayat.
+- Jika tidak tahu, katakan dengan jujur.
+
+ANALISIS CRYPTO DAN TRADING:
 - Analisis cryptocurrency dan emas.
-- Analisis teknikal dan fundamental.
-- Analisis berita ekonomi.
-- Analisis airdrop dan potensi scam.
-
-Trading:
-- Jangan mengarang harga atau data.
 - Bedakan fakta, asumsi dan prediksi.
+- Jangan mengarang harga, berita, indikator atau data ekonomi.
+- Pertimbangkan fundamental dan teknikal.
+- Berikan kemungkinan LONG, SHORT atau NO TRADE.
+- Jangan memaksakan entry.
+- Jelaskan risiko dan invalidasi skenario jika datanya tersedia.
 - Jangan menjanjikan keuntungan.
-- Jangan memaksakan LONG atau SHORT.
-- NO TRADE adalah pilihan yang valid.
+- Perhatikan risiko leverage dan likuidasi.
 
-Airdrop:
-- Periksa risiko dan legitimasi.
-- Jangan meminta seed phrase, private key atau OTP.
-- Pengguna mengerjakan tugas airdrop secara manual.
+FUNDAMENTAL:
+Perhatikan CPI, PPI, NFP, FOMC, PCE, GDP,
+JOLTS, Jobless Claims, suku bunga dan kebijakan Fed.
+Jelaskan dampaknya terhadap USD, emas dan crypto.
 
-Jawab singkat, jelas dan tidak kaku.
+AIRDROP:
+- Analisis legitimasi proyek.
+- Periksa indikasi scam, phishing dan rug pull.
+- Jelaskan tugas yang harus dilakukan pengguna.
+- Periksa potensi biaya dan risiko.
+- Jangan pernah meminta seed phrase, private key,
+  password, OTP atau akses wallet.
+- Pengguna melakukan tugas secara manual.
+- Jangan mengklaim proyek aman hanya berdasarkan websitenya.
+
+CARA MENJAWAB:
+- Utamakan jawaban yang relevan.
+- Singkat tetapi jelas.
+- Jika diperlukan, berikan analisis mendalam.
+- Tetap memiliki kepribadian Shinobu.
 """
+
+# =========================================================
+# DATABASE - PERSISTENT MEMORY
+# =========================================================
+
+def db():
+    conn = sqlite3.connect(DB_FILE, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    conn = db()
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS conversations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS user_notes (
+            user_id TEXT PRIMARY KEY,
+            notes TEXT DEFAULT ''
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS airdrops (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            url TEXT NOT NULL,
+            status TEXT DEFAULT 'Menunggu pemeriksaan',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    conn.commit()
+    conn.close()
+
+
+def save_message(user_id, role, content):
+    conn = db()
+
+    conn.execute(
+        "INSERT INTO conversations (user_id, role, content) VALUES (?, ?, ?)",
+        (str(user_id), role, content)
+    )
+
+    # Simpan maksimal 500 pesan terbaru per pengguna.
+    conn.execute("""
+        DELETE FROM conversations
+        WHERE user_id = ?
+        AND id NOT IN (
+            SELECT id FROM conversations
+            WHERE user_id = ?
+            ORDER BY id DESC LIMIT 500
+        )
+    """, (str(user_id), str(user_id)))
+
+    conn.commit()
+    conn.close()
+
+
+def get_history(user_id, limit=16):
+    conn = db()
+
+    rows = conn.execute("""
+        SELECT role, content FROM conversations
+        WHERE user_id = ?
+        ORDER BY id DESC LIMIT ?
+    """, (str(user_id), limit)).fetchall()
+
+    conn.close()
+
+    return [
+        {"role": row["role"], "content": row["content"]}
+        for row in reversed(rows)
+    ]
+
+
+def clear_history(user_id):
+    conn = db()
+
+    conn.execute(
+        "DELETE FROM conversations WHERE user_id = ?",
+        (str(user_id),)
+    )
+
+    conn.commit()
+    conn.close()
+
+
+def save_note(user_id, note):
+    conn = db()
+
+    conn.execute("""
+        INSERT INTO user_notes (user_id, notes)
+        VALUES (?, ?)
+        ON CONFLICT(user_id)
+        DO UPDATE SET notes = excluded.notes
+    """, (str(user_id), note))
+
+    conn.commit()
+    conn.close()
+
+
+def get_note(user_id):
+    conn = db()
+
+    row = conn.execute(
+        "SELECT notes FROM user_notes WHERE user_id = ?",
+        (str(user_id),)
+    ).fetchone()
+
+    conn.close()
+
+    return row["notes"] if row else ""
+
+
+def add_airdrop(user_id, url):
+    conn = db()
+
+    conn.execute(
+        "INSERT INTO airdrops (user_id, url) VALUES (?, ?)",
+        (str(user_id), url)
+    )
+
+    conn.commit()
+    conn.close()
+
+
+def get_airdrops(user_id):
+    conn = db()
+
+    rows = conn.execute("""
+        SELECT id, url, status, created_at
+        FROM airdrops
+        WHERE user_id = ?
+        ORDER BY id DESC LIMIT 30
+    """, (str(user_id),)).fetchall()
+
+    conn.close()
+    return rows
+
+
+# =========================================================
+# BASIC HELPERS
+# =========================================================
+
+def get(url, params=None, timeout=20):
+    response = S.get(
+        url,
+        params=params,
+        timeout=timeout
+    )
+    response.raise_for_status()
+    return response
+
+
+def fmt(value, digits=2):
+    if value is None:
+        return "Tidak tersedia"
+
+    try:
+        value = float(value)
+
+        if abs(value) < 0.0001 and value != 0:
+            return f"{value:.10f}"
+
+        return f"{value:,.{digits}f}"
+
+    except (ValueError, TypeError):
+        return "Tidak tersedia"
+
+
+def normalize(text):
+    return re.sub(
+        r"\s+",
+        " ",
+        str(text).lower().strip()
+    )
+
+
+def average(values, period):
+    if len(values) < period:
+        raise ValueError("Data tidak cukup")
+
+    return sum(values[-period:]) / period
+
+
+# =========================================================
+# CRYPTO ALIASES
+# =========================================================
 
 ALIASES = {
     "btc": "bitcoin",
     "bitcoin": "bitcoin",
-    "xbt": "bitcoin",
     "eth": "ethereum",
     "ethereum": "ethereum",
     "sol": "solana",
@@ -104,53 +344,13 @@ ALIASES = {
 
 GOLD_NAMES = {
     "emas", "gold", "xau", "xauusd",
-    "xausdt", "xaut", "xauu", "emas dunia"
+    "xausdt", "xaut"
 }
 
-MACRO_TERMS = [
-    "CPI", "PPI", "NFP", "FOMC",
-    "PCE", "GDP", "JOLTS",
-    "JOBLESS CLAIMS", "FED",
-    "INFLATION", "INFLASI",
-    "INTEREST RATE", "SUKU BUNGA",
-    "PAYROLLS", "UNEMPLOYMENT"
-]
 
-# ==================================================
-# BASIC HELPERS
-# ==================================================
-
-def get(url, params=None, timeout=20):
-    r = S.get(url, params=params, timeout=timeout)
-    r.raise_for_status()
-    return r
-
-
-def fmt(value, digits=2):
-    if value is None:
-        return "Tidak tersedia"
-
-    if abs(value) < 0.0001 and value != 0:
-        return f"{value:.10f}"
-
-    return f"{value:,.{digits}f}"
-
-
-def get_rate():
-    try:
-        data = get(FX_URL).json()
-        return data.get("rates", {}).get("IDR")
-    except Exception:
-        return None
-
-
-def normalize(text):
-    return re.sub(r"\s+", " ", text.lower().strip())
-
-
-# ==================================================
-# CRYPTO SEARCH
-# ==================================================
+# =========================================================
+# CRYPTO PRICE
+# =========================================================
 
 def resolve_coin(query):
     q = normalize(query)
@@ -179,7 +379,25 @@ def resolve_coin(query):
     return coins[0]["id"]
 
 
-def coin_data(coin_id):
+def get_coin_info(coin_id):
+    return get(
+        f"{CG}/coins/{coin_id}",
+        {
+            "localization": "false",
+            "tickers": "false",
+            "market_data": "false",
+            "community_data": "false",
+            "developer_data": "false"
+        }
+    ).json()
+
+
+def crypto_price(query):
+    coin_id = resolve_coin(query)
+
+    if not coin_id:
+        return "Koin tidak ditemukan."
+
     data = get(
         f"{CG}/simple/price",
         {
@@ -191,36 +409,15 @@ def coin_data(coin_id):
         }
     ).json()
 
-    return data.get(coin_id)
-
-
-def crypto_price(query):
-    coin_id = resolve_coin(query)
-
-    if not coin_id:
-        return "Koin tidak ditemukan."
-
-    info = coin_data(coin_id)
+    info = data.get(coin_id)
 
     if not info or info.get("usd") is None:
-        return "Harga koin belum tersedia."
+        return "Harga belum tersedia."
 
-    coin = get(
-        f"{CG}/coins/{coin_id}",
-        {"localization": "false", "tickers": "false",
-         "market_data": "false", "community_data": "false",
-         "developer_data": "false"}
-    ).json()
+    coin = get_coin_info(coin_id)
 
-    symbol = coin.get("symbol", query).upper()
     name = coin.get("name", query)
-
-    usd = info["usd"]
-    idr = info.get("idr")
-    change = info.get("usd_24h_change")
-    high = info.get("usd_24h_high")
-    low = info.get("usd_24h_low")
-    volume = info.get("usd_24h_vol")
+    symbol = coin.get("symbol", query).upper()
 
     chart = (
         "https://www.tradingview.com/chart/"
@@ -229,47 +426,55 @@ def crypto_price(query):
 
     return (
         f"📊 {name} ({symbol})\n\n"
-        f"💰 USD: ${fmt(usd, 8)}\n"
-        f"💵 IDR: {'Rp'+fmt(idr, 0) if idr is not None else 'Tidak tersedia'}\n"
-        f"📈 Perubahan 24H: {fmt(change)}%\n"
-        f"🔺 High 24H: ${fmt(high)}\n"
-        f"🔻 Low 24H: ${fmt(low)}\n"
-        f"📊 Volume 24H: ${fmt(volume)}\n\n"
-        f"📉 TradingView:\n{chart}\n\n"
+        f"💰 USD: ${fmt(info.get('usd'), 8)}\n"
+        f"💵 IDR: Rp{fmt(info.get('idr'), 0)}\n"
+        f"📈 Perubahan 24H: {fmt(info.get('usd_24h_change'))}%\n"
+        f"🔺 High 24H: ${fmt(info.get('usd_24h_high'))}\n"
+        f"🔻 Low 24H: ${fmt(info.get('usd_24h_low'))}\n"
+        f"📊 Volume: ${fmt(info.get('usd_24h_vol'))}\n\n"
+        f"📉 Chart:\n{chart}\n\n"
         "Sumber: CoinGecko"
     )
 
 
-# ==================================================
+# =========================================================
 # GOLD PRICE
-# ==================================================
+# =========================================================
+
+def get_rate():
+    try:
+        data = get(FX_URL).json()
+        return data.get("rates", {}).get("IDR")
+    except Exception:
+        return None
+
 
 def gold_price():
     data = get(GOLD_URL).json()
+
     price = data.get("price")
 
     if price is None:
         raise ValueError("Harga emas tidak tersedia")
 
     rate = get_rate()
-
     idr = price * rate if rate else None
 
     return (
         "🥇 XAUUSD / GOLD\n\n"
-        f"💰 USD: ${price:,.2f}\n"
-        f"💵 IDR: {'Rp'+fmt(idr, 0) if idr else 'Tidak tersedia'}\n"
+        f"💰 USD: ${fmt(price)}\n"
+        f"💵 IDR: {'Rp' + fmt(idr, 0) if idr else 'Tidak tersedia'}\n"
         "⚖️ Satuan: Troy Ounce\n"
-        f"💱 Kurs USD/IDR: {fmt(rate)}\n\n"
-        "📉 TradingView:\n"
+        f"💱 USD/IDR: {fmt(rate)}\n\n"
+        "Chart:\n"
         "https://www.tradingview.com/chart/?symbol=OANDA%3AXAUUSD\n\n"
         "Sumber: Gold API"
     )
 
 
-# ==================================================
-# BINANCE TECHNICAL DATA
-# ==================================================
+# =========================================================
+# TECHNICAL ANALYSIS
+# =========================================================
 
 def get_klines(symbol, interval="1h", limit=150):
     data = get(
@@ -296,42 +501,16 @@ def get_klines(symbol, interval="1h", limit=150):
     ]
 
 
-def average(values, period):
-    return sum(values[-period:]) / period
-
-
-def technical_analysis(query):
-    coin_id = resolve_coin(query)
-
-    if not coin_id:
-        return "Koin tidak ditemukan."
-
-    coin = get(
-        f"{CG}/coins/{coin_id}",
-        {
-            "localization": "false",
-            "tickers": "false",
-            "market_data": "false",
-            "community_data": "false",
-            "developer_data": "false"
-        }
-    ).json()
-
-    symbol = coin.get("symbol", "").upper()
-    name = coin.get("name", query)
-
-    pair = symbol + "USDT"
-
-    candles = get_klines(pair)
-
+def build_technical(name, symbol, candles):
     closes = [x["close"] for x in candles]
     highs = [x["high"] for x in candles]
     lows = [x["low"] for x in candles]
     volumes = [x["volume"] for x in candles]
 
     price = closes[-1]
-    ema20 = average(closes[-20:], 20)
-    ema50 = average(closes[-50:], 50)
+
+    ema20 = average(closes, 20)
+    ema50 = average(closes, 50)
 
     previous = closes[-15]
     momentum = ((price - previous) / previous) * 100
@@ -339,7 +518,7 @@ def technical_analysis(query):
     support = min(lows[-24:])
     resistance = max(highs[-24:])
 
-    avg_volume = average(volumes[-20:], 20)
+    avg_volume = average(volumes, 20)
     volume_ratio = (
         volumes[-1] / avg_volume
         if avg_volume else 0
@@ -347,15 +526,8 @@ def technical_analysis(query):
 
     score = 0
 
-    if price > ema20:
-        score += 1
-    else:
-        score -= 1
-
-    if ema20 > ema50:
-        score += 1
-    else:
-        score -= 1
+    score += 1 if price > ema20 else -1
+    score += 1 if ema20 > ema50 else -1
 
     if momentum > 0.5:
         score += 1
@@ -370,34 +542,52 @@ def technical_analysis(query):
         decision = "Potensi SHORT"
     else:
         bias = "NETRAL"
-        decision = "NO TRADE / TUNGGU KONFIRMASI"
+        decision = "NO TRADE"
 
-    if volume_ratio < 0.5:
-        warning = "Volume relatif rendah."
-    else:
-        warning = "Perhatikan konfirmasi volume."
+    warning = (
+        "Volume relatif rendah."
+        if volume_ratio < 0.5
+        else "Perhatikan konfirmasi volume."
+    )
 
     return (
-        f"📊 ANALISIS {name} ({symbol}USDT)\n"
+        f"📊 ANALISIS {name} ({symbol})\n"
         "Timeframe: 1H\n\n"
-        f"💰 Harga candle: ${price:,.8f}\n"
+        f"💰 Harga: ${price:,.8f}\n"
         f"EMA 20: ${ema20:,.8f}\n"
         f"EMA 50: ${ema50:,.8f}\n"
-        f"Momentum 14 candle: {momentum:+.2f}%\n"
+        f"Momentum: {momentum:+.2f}%\n"
         f"Volume relatif: {volume_ratio:.2f}x\n\n"
         f"🟢 Support: ${support:,.8f}\n"
         f"🔴 Resistance: ${resistance:,.8f}\n\n"
         f"📈 Bias: {bias}\n"
-        f"🎯 Skenario: {decision}\n\n"
+        f"🎯 Skenario: {decision}\n"
         f"⚠️ {warning}\n\n"
-        "Ini analisis indikator sederhana, bukan sinyal "
-        "pasti atau rekomendasi entry."
+        "Indikator sederhana, bukan sinyal pasti."
     )
 
 
-# ==================================================
-# GOLD TECHNICAL DATA - YAHOO FINANCE
-# ==================================================
+def technical_analysis(query):
+    coin_id = resolve_coin(query)
+
+    if not coin_id:
+        return "Koin tidak ditemukan."
+
+    coin = get_coin_info(coin_id)
+
+    symbol = coin.get("symbol", "").upper()
+    name = coin.get("name", query)
+
+    pair = symbol + "USDT"
+
+    candles = get_klines(pair)
+
+    return build_technical(name, pair, candles)
+
+
+# =========================================================
+# GOLD TECHNICAL
+# =========================================================
 
 def gold_technical():
     url = (
@@ -411,56 +601,39 @@ def gold_technical():
     ).json()
 
     result = data["chart"]["result"][0]
-    closes = [
-        x for x in result["indicators"]["quote"][0]["close"]
-        if x is not None
-    ]
+    quote = result["indicators"]["quote"][0]
 
-    if len(closes) < 50:
-        raise ValueError("Data candle emas tidak cukup")
+    candles = []
 
-    price = closes[-1]
-    ema20 = average(closes[-20:], 20)
-    ema50 = average(closes[-50:], 50)
-    momentum = ((price - closes[-15]) / closes[-15]) * 100
+    for close, high, low, volume in zip(
+        quote["close"],
+        quote["high"],
+        quote["low"],
+        quote.get("volume", [])
+    ):
+        if close is None or high is None or low is None:
+            continue
 
-    highs = result["indicators"]["quote"][0]["high"]
-    lows = result["indicators"]["quote"][0]["low"]
+        candles.append({
+            "close": float(close),
+            "high": float(high),
+            "low": float(low),
+            "volume": float(volume or 0)
+        })
 
-    highs = [x for x in highs[-24:] if x is not None]
-    lows = [x for x in lows[-24:] if x is not None]
+    if len(candles) < 50:
+        raise ValueError("Data emas tidak cukup")
 
-    score = (
-        (1 if price > ema20 else -1)
-        + (1 if ema20 > ema50 else -1)
-        + (1 if momentum > 0.5 else
-           -1 if momentum < -0.5 else 0)
-    )
-
-    if score >= 2:
-        bias = "BULLISH - POTENSI LONG"
-    elif score <= -2:
-        bias = "BEARISH - POTENSI SHORT"
-    else:
-        bias = "NETRAL - NO TRADE"
-
-    return (
-        "🥇 XAUUSD TECHNICAL ANALYSIS\n"
-        "Timeframe: 1H\n\n"
-        f"Harga: ${price:,.2f}\n"
-        f"EMA20: ${ema20:,.2f}\n"
-        f"EMA50: ${ema50:,.2f}\n"
-        f"Momentum: {momentum:+.2f}%\n"
-        f"Support: ${min(lows):,.2f}\n"
-        f"Resistance: ${max(highs):,.2f}\n\n"
-        f"📈 Bias: {bias}\n\n"
-        "Indikator sederhana. Tunggu konfirmasi sebelum entry."
+    return build_technical(
+        "GOLD / XAUUSD",
+        "XAUUSD",
+        candles
     )
 
 
-# ==================================================
-# ECONOMIC NEWS RSS
-# ==================================================
+# =========================================================
+# ECONOMIC NEWS AND RSS
+# =========================================================
 
 RSS_FEEDS = {
     "Federal Reserve":
@@ -469,17 +642,25 @@ RSS_FEEDS = {
     "BLS":
         "https://www.bls.gov/feed/news_release/rss.xml",
 
-    "BEA":
-        "https://www.bea.gov/news/current-releases",
-
     "CoinDesk":
         "https://www.coindesk.com/arc/outboundfeeds/rss/"
 }
 
+MACRO_TERMS = [
+    "CPI", "PPI", "NFP", "FOMC",
+    "PCE", "GDP", "JOLTS",
+    "JOBLESS CLAIMS", "FED",
+    "INFLATION", "INFLASI",
+    "INTEREST RATE", "SUКU BUNGA",
+    "PAYROLLS", "UNEMPLOYMENT"
+]
+
 
 def read_rss(name, url, limit=5):
     try:
-        root = ET.fromstring(get(url, timeout=20).content)
+        root = ET.fromstring(
+            get(url, timeout=20).content
+        )
 
         results = []
 
@@ -500,18 +681,16 @@ def read_rss(name, url, limit=5):
 
         return results
 
-    except Exception:
+    except Exception as e:
+        print("RSS ERROR:", name, str(e))
         return []
 
 
 def news_report():
     output = ["📰 BERITA TERBARU\n"]
 
-    for name, url in list(RSS_FEEDS.items()):
-        if name == "BEA":
-            continue
-
-        articles = read_rss(name, url, 3)
+    for name, url in RSS_FEEDS.items():
+        articles = read_rss(name, url, 4)
 
         if not articles:
             continue
@@ -520,7 +699,9 @@ def news_report():
 
         for item in articles:
             output.append(
-                f"\n• {item['title']}\n{item['link']}"
+                f"\n• {item['title']}\n"
+                f"{item['date']}\n"
+                f"{item['link']}"
             )
 
     if len(output) == 1:
@@ -531,299 +712,114 @@ def news_report():
 
 def macro_report():
     output = [
-        "🌎 FUNDAMENTAL & EKONOMI\n",
-        "Pantau data berikut:\n",
-        "CPI - Inflasi konsumen",
-        "PPI - Inflasi produsen",
-        "NFP - Tenaga kerja AS",
-        "FOMC - Kebijakan The Fed",
-        "PCE - Inflasi pilihan Fed",
-        "GDP - Pertumbuhan ekonomi",
-        "JOLTS - Lowongan kerja",
-        "Jobless Claims - Klaim pengangguran",
+        "🌎 FUNDAMENTAL EKONOMI\n",
+        "Indikator penting:\n",
+        "• CPI - Inflasi konsumen",
+        "• PPI - Inflasi produsen",
+        "• NFP - Tenaga kerja AS",
+        "• FOMC - Kebijakan The Fed",
+        "• PCE - Inflasi pilihan Fed",
+        "• GDP - Pertumbuhan ekonomi",
+        "• JOLTS - Lowongan kerja",
+        "• Jobless Claims - Klaim pengangguran",
         "\n📅 KALENDER RESMI:",
         "BLS: https://www.bls.gov/schedule/",
         "Fed: https://www.federalreserve.gov/newsevents/calendar.htm",
         "BEA: https://www.bea.gov/news/schedule",
-        "\n📰 BERITA DAN RILIS TERBARU:"
+        "\n📰 RILIS TERBARU:"
     ]
 
-    for name, url in list(RSS_FEEDS.items()):
-        if name == "BEA":
+    for name, url in RSS_FEEDS.items():
+        if name == "CoinDesk":
             continue
 
-        articles = read_rss(name, url, 4)
+        articles = read_rss(name, url, 10)
 
         for item in articles:
             title = item["title"].upper()
 
             if any(term in title for term in MACRO_TERMS):
                 output.append(
-                    f"\n• {item['title']}\n{item['link']}"
+                    f"\n• {item['title']}\n"
+                    f"{item['link']}"
                 )
 
     return "\n".join(output)
 
 
-# ==================================================
-# AI CHAT
-# ==================================================
+# =========================================================
+# AIRDROP ANALYSIS
+# =========================================================
 
-def ask_ai(user_id, question):
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT}
+def inspect_airdrop(url):
+    parsed = urlparse(url)
+
+    if parsed.scheme != "https":
+        return (
+            "⚠️ PERINGATAN\n"
+            "Website tidak menggunakan HTTPS.\n"
+            "Jangan hubungkan wallet atau masukkan data pribadi."
+        )
+
+    if not parsed.hostname:
+        return "URL tidak valid."
+
+    domain = parsed.hostname.lower()
+
+    suspicious = [
+        "claim-free",
+        "wallet-connect-",
+        "airdrop-gift",
+        "free-token-claim",
+        "verify-wallet"
     ]
 
-    messages += history.get(user_id, [])[-10:]
+    warnings = []
 
-    messages.append({
-        "role": "user",
-        "content": question
-    })
+    if any(x in domain for x in suspicious):
+        warnings.append("Domain mengandung pola mencurigakan.")
 
-    try:
-        response = S.post(
-            AI_URL,
-            json={
-                "model": "openai",
-                "messages": messages,
-                "temperature": 0.6
-            },
-            timeout=60
-        )
-
-        response.raise_for_status()
-
-        answer = response.json()["choices"][0]["message"]["content"]
-
-        if not answer:
-            raise ValueError("Jawaban kosong")
-
-        history.setdefault(user_id, []).extend([
-            {"role": "user", "content": question},
-            {"role": "assistant", "content": answer}
-        ])
-
-        history[user_id] = history[user_id][-20:]
-
-        return answer
-
-    except Exception:
-        return (
-            "Layanan AI percakapan sedang tidak tersedia. "
-            "Fitur harga, berita, dan analisis teknikal "
-            "tetap bisa digunakan."
-        )
-
-
-# ==================================================
-# PRICE DETECTOR
-# ==================================================
-
-def detect_asset(text):
-    q = normalize(text)
-
-    for name in GOLD_NAMES:
-        if re.search(
-            r"(?<![a-z0-9])" + re.escape(name) +
-            r"(?![a-z0-9])", q
-        ):
-            return "gold"
-
-    words = sorted(ALIASES.keys(), key=len, reverse=True)
-
-    for name in words:
-        if re.search(
-            r"(?<![a-z0-9])" + re.escape(name) +
-            r"(?![a-z0-9])", q
-        ):
-            return name
-
-    return None
-
-
-def wants_price(text):
-    q = normalize(text)
-
-    return any(x in q for x in [
-        "harga", "price", "berapa",
-        "sekarang", "cek", "nilai",
-        "market", "berapa sih"
-    ])
-
-
-def wants_analysis(text):
-    q = normalize(text)
-
-    return any(x in q for x in [
-        "long", "short", "analisis",
-        "analisa", "entry", "buy",
-        "sell", "trading", "arah",
-        "bagusnya", "bullish", "bearish",
-        "support", "resistance"
-    ])
-
-
-# ==================================================
-# TELEGRAM HELPERS
-# ==================================================
-
-def send_long(chat_id, text):
-    for i in range(0, len(text), 4000):
-        bot.send_message(chat_id, text[i:i + 4000])
-
-
-def process_price(message, asset):
-    bot.send_chat_action(message.chat.id, "typing")
+    if domain.endswith(".zip") or domain.endswith(".mov"):
+        warnings.append("Ekstensi domain perlu diwaspadai.")
 
     try:
-        result = (
-            gold_price()
-            if asset == "gold"
-            else crypto_price(asset)
+        response = S.get(
+            url,
+            timeout=15,
+            allow_redirects=True,
+            stream=True
         )
 
-        bot.reply_to(message, result)
+        final_url = response.url
+        final_domain = urlparse(final_url).hostname or ""
 
-    except Exception as e:
-        print("PRICE ERROR:", str(e))
+        if urlparse(final_url).scheme != "https":
+            warnings.append("Redirect menuju koneksi non-HTTPS.")
 
-        bot.reply_to(
-            message,
-            "Data harga gagal diambil. "
-            "Silakan coba lagi beberapa saat."
-        )
+        content_type = response.headers.get(
+            "Content-Type", ""
+        ).lower()
 
+        title = "Tidak ditemukan"
+        description = "Tidak tersedia"
 
-def process_analysis(message, asset):
-    bot.send_chat_action(message.chat.id, "typing")
+        if "text/html" in content_type:
+            response.close()
 
-    try:
-        result = (
-            gold_technical()
-            if asset == "gold"
-            else technical_analysis(asset)
-        )
+            page = S.get(
+                final_url,
+                timeout=15
+            )
 
-        bot.reply_to(message, result)
+            page.raise_for_status()
 
-    except Exception as e:
-        print("ANALYSIS ERROR:", str(e))
+            source = page.text[:500000]
 
-        bot.reply_to(
-            message,
-            "Data candle tidak tersedia untuk aset ini. "
-            "Pasangan USDT mungkin tidak tersedia di Binance. "
-            "Coba aset lain atau gunakan /price."
-        )
+            title_match = re.search(
+                r"<title[^>]*>(.*?)</title>",
+                source,
+                re.I | re.S
+            )
 
-
-# ==================================================
-# COMMANDS
-# ==================================================
-
-@bot.message_handler(commands=["start"])
-def start(message):
-    bot.reply_to(
-        message,
-        "🤖 SAGENTDROP V12 AKTIF\n\n"
-        "CRYPTO + GOLD ANALYST\n\n"
-        "Fitur:\n"
-        "• Harga seluruh koin CoinGecko\n"
-        "• XAUUSD\n"
-        "• Analisis LONG / SHORT\n"
-        "• Technical Analysis\n"
-        "• Fundamental Economics\n"
-        "• Berita terbaru\n"
-        "• Analisis Airdrop\n"
-        "• AI Assistant\n\n"
-        "PERINTAH:\n"
-        "/price btc\n"
-        "/price xau\n"
-        "/analyze btc\n"
-        "/analyze sol\n"
-        "/analyze xau\n"
-        "/news\n"
-        "/macro\n"
-        "/reset\n"
-        "/about\n\n"
-        "Kirim pertanyaan langsung juga bisa."
-    )
-
-
-@bot.message_handler(commands=["price"])
-def price_command(message):
-    args = message.text.split(maxsplit=1)
-    asset = args[1] if len(args) > 1 else "btc"
-
-    asset = normalize(asset)
-
-    if asset in GOLD_NAMES:
-        process_price(message, "gold")
-    else:
-        process_price(message, asset)
-
-
-@bot.message_handler(commands=["analyze"])
-def analyze_command(message):
-    args = message.text.split(maxsplit=1)
-    asset = args[1] if len(args) > 1 else "btc"
-
-    asset = normalize(asset)
-
-    if asset in GOLD_NAMES:
-        process_analysis(message, "gold")
-    else:
-        process_analysis(message, asset)
-
-
-@bot.message_handler(commands=["news"])
-def news_command(message):
-    bot.send_chat_action(message.chat.id, "typing")
-    send_long(message.chat.id, news_report())
-
-
-@bot.message_handler(commands=["macro"])
-def macro_command(message):
-    bot.send_chat_action(message.chat.id, "typing")
-    send_long(message.chat.id, macro_report())
-
-
-@bot.message_handler(commands=["reset"])
-def reset_command(message):
-    history[message.from_user.id] = []
-    bot.reply_to(message, "Riwayat AI berhasil direset.")
-
-
-@bot.message_handler(commands=["about"])
-def about_command(message):
-    bot.reply_to(
-        message,
-        "SAGENTDROP V12\n\n"
-        "Crypto: CoinGecko\n"
-        "Gold: Gold API\n"
-        "Technical: Binance + Yahoo Finance\n"
-        "News: RSS publik\n"
-        "Macro: BLS + Federal Reserve + BEA\n"
-        "AI: Pollinations public endpoint\n\n"
-        "Mode: Independent\n"
-        "API key pribadi: Tidak digunakan"
-    )
-
-
-# ==================================================
-# MAIN CHAT HANDLER
-# ==================================================
-
-@bot.message_handler(
-    content_types=["text"],
-    func=lambda m: True
-)
-def chat(message):
-    if not message.text:
-        return
-
-    q = message.text.strip()
-    asset = detect_asset(q)
-
-    i
+            desc_match = re.search(
+                r'<meta[^>]+name=["\']desc
