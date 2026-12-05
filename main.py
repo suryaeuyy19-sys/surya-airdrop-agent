@@ -2,24 +2,17 @@
 import os
 import re
 import time
-import socket
-import ipaddress
-from urllib.parse import urlparse, urljoin
-
+import html
 import requests
 import telebot
 import psycopg2
-from bs4 import BeautifulSoup
 
-try:
-    from playwright.sync_api import sync_playwright
-except ImportError:
-    sync_playwright = None
+from datetime import datetime
 
-
-# =========================
-# CONFIG
-# =========================
+# =====================================
+# SAGENTDROP CRYPTO ASSISTANT
+# VERSION 5.0
+# =====================================
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -29,27 +22,26 @@ if not TOKEN or not DATABASE_URL:
 
 bot = telebot.TeleBot(TOKEN)
 
+BINANCE = "https://api.binance.com"
+COINGECKO = "https://api.coingecko.com/api/v3"
+
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; SuryaAirdropAgent/4.0)"
+    "User-Agent": "Sagentdrop-Crypto-Assistant/5.0"
 }
 
-MAX_PAGE_SIZE = 2_000_000
-MAX_REDIRECTS = 5
+session = requests.Session()
+session.headers.update(HEADERS)
 
 
-# =========================
+# =====================================
 # DATABASE
-# =========================
+# =====================================
 
 def db():
     return psycopg2.connect(
         DATABASE_URL,
-        connect_timeout=10,
-        keepalives=1,
-        keepalives_idle=30,
-        keepalives_interval=10,
-        keepalives_count=3,
-        application_name="Sagentdrop"
+        connect_timeout=15,
+        application_name="SagentdropV5"
     )
 
 
@@ -70,646 +62,692 @@ def query(sql, params=(), fetch=False):
 
 def init_db():
     query("""
-        CREATE TABLE IF NOT EXISTS airdrops (
+        CREATE TABLE IF NOT EXISTS chat_history (
             id SERIAL PRIMARY KEY,
             chat_id BIGINT NOT NULL,
-            url TEXT NOT NULL,
-            status TEXT DEFAULT 'Menunggu pemeriksaan',
-            result TEXT,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
 
+
+def save_chat(chat_id, role, content):
     query("""
-        CREATE TABLE IF NOT EXISTS quest_tasks (
-            id SERIAL PRIMARY KEY,
-            chat_id BIGINT NOT NULL,
-            airdrop_id INTEGER NOT NULL,
-            title TEXT NOT NULL,
-            task_type TEXT NOT NULL,
-            task_url TEXT,
-            status TEXT DEFAULT 'Belum selesai',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE (airdrop_id, title, task_url)
-        )
-    """)
+        INSERT INTO chat_history (chat_id, role, content)
+        VALUES (%s, %s, %s)
+    """, (chat_id, role, content))
 
 
-def save_link(chat_id, url):
-    rows = query("""
-        INSERT INTO airdrops (chat_id, url)
-        VALUES (%s, %s)
-        RETURNING id
-    """, (chat_id, url), True)
-    return rows[0][0]
+# =====================================
+# HTTP
+# =====================================
 
-
-def get_link(chat_id, airdrop_id):
-    rows = query("""
-        SELECT id, url, status
-        FROM airdrops
-        WHERE chat_id = %s AND id = %s
-    """, (chat_id, airdrop_id), True)
-    return rows[0] if rows else None
-
-
-def save_quest(chat_id, airdrop_id, title, task_type, task_url):
-    query("""
-        INSERT INTO quest_tasks
-        (chat_id, airdrop_id, title, task_type, task_url)
-        VALUES (%s, %s, %s, %s, %s)
-        ON CONFLICT (airdrop_id, title, task_url)
-        DO UPDATE SET task_type = EXCLUDED.task_type
-    """, (chat_id, airdrop_id, title, task_type, task_url))
-
-
-def get_quests(chat_id, airdrop_id):
-    return query("""
-        SELECT id, title, task_type, task_url, status
-        FROM quest_tasks
-        WHERE chat_id = %s AND airdrop_id = %s
-        ORDER BY id
-    """, (chat_id, airdrop_id), True)
-
-
-# =========================
-# URL SECURITY
-# =========================
-
-def valid_url(url):
-    try:
-        parsed = urlparse(url)
-
-        if parsed.scheme not in ("http", "https"):
-            return False
-
-        if not parsed.hostname:
-            return False
-
-        if parsed.username or parsed.password:
-            return False
-
-        if parsed.port and not (1 <= parsed.port <= 65535):
-            return False
-
-        addresses = socket.getaddrinfo(
-            parsed.hostname,
-            parsed.port or (443 if parsed.scheme == "https" else 80),
-            type=socket.SOCK_STREAM
-        )
-
-        if not addresses:
-            return False
-
-        for address in addresses:
-            ip = ipaddress.ip_address(address[4][0])
-            if not ip.is_global:
-                return False
-
-        return True
-
-    except Exception:
-        return False
-
-
-# =========================
-# WEBSITE READER
-# =========================
-
-def scan_static(url):
-    current = url
-
-    for _ in range(MAX_REDIRECTS + 1):
-        if not valid_url(current):
-            raise ValueError("URL tidak aman atau tidak valid.")
-
-        response = requests.get(
-            current,
-            headers=HEADERS,
-            timeout=(15, 30),
-            stream=True,
-            allow_redirects=False
-        )
-
-        try:
-            if response.status_code in (301, 302, 303, 307, 308):
-                location = response.headers.get("Location")
-                if not location:
-                    raise ValueError("Redirect tidak memiliki tujuan.")
-
-                current = urljoin(current, location)
-                continue
-
-            response.raise_for_status()
-
-            content_type = response.headers.get("Content-Type", "")
-            if "text/html" not in content_type.lower():
-                raise ValueError("Website tidak mengirim halaman HTML.")
-
-            data = bytearray()
-
-            for chunk in response.iter_content(8192):
-                if chunk:
-                    data.extend(chunk)
-
-                if len(data) > MAX_PAGE_SIZE:
-                    raise ValueError("Ukuran halaman terlalu besar.")
-
-            return bytes(data), current
-
-        finally:
-            response.close()
-
-    raise ValueError("Terlalu banyak redirect.")
-
-
-def scan_javascript(url):
-    if sync_playwright is None:
-        return None
-
-    if not valid_url(url):
-        raise ValueError("URL tidak aman.")
-
-    browser = None
-
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
-
-            page.goto(
-                url,
-                wait_until="domcontentloaded",
-                timeout=30000
-            )
-
-            page.wait_for_timeout(2500)
-
-            title = page.title()
-            text = page.locator("body").inner_text(timeout=10000)
-
-            links = page.locator("a").evaluate_all("""
-                elements => elements.map(a => ({
-                    text: (a.innerText ||
-                           a.getAttribute('aria-label') || '').trim(),
-                    href: a.href
-                }))
-            """)
-
-            return title, text, links
-
-    except Exception as error:
-        print("JavaScript scan warning:", error)
-        return None
-
-    finally:
-        if browser:
-            try:
-                browser.close()
-            except Exception:
-                pass
-
-
-# =========================
-# QUEST DETECTOR
-# =========================
-
-PATTERNS = {
-    "Telegram Join": [
-        "join telegram", "telegram group",
-        "join our telegram", "telegram channel"
-    ],
-    "X Follow": [
-        "follow on x", "follow us on x",
-        "follow twitter", "follow us on twitter"
-    ],
-    "Social Post": [
-        "tweet about", "post on x",
-        "retweet", "repost", "share this post"
-    ],
-    "Website Visit": [
-        "visit website", "visit our website",
-        "explore website", "visit the site"
-    ],
-    "Wallet": [
-        "connect wallet", "connect your wallet"
-    ],
-    "Claim": [
-        "claim reward", "claim token",
-        "claim your reward"
-    ],
-    "Referral": [
-        "invite friends", "refer friends", "referral"
-    ],
-    "Quiz": [
-        "complete quiz", "answer questions", "take the quiz"
-    ],
-    "Discord Join": [
-        "join discord", "discord server"
-    ],
-    "Daily Check-in": [
-        "daily check", "daily login", "check in daily"
-    ]
-}
-
-
-def detect_type(text):
-    lower = re.sub(r"\s+", " ", text.lower())
-
-    for task_type, keywords in PATTERNS.items():
-        if any(word in lower for word in keywords):
-            return task_type
-
-    if "complete" in lower or "quest" in lower:
-        return "Other Quest"
-
-    return None
-
-
-def analyze_page(url):
-    html_data, final_url = scan_static(url)
-
-    soup = BeautifulSoup(html_data, "html.parser")
-
-    title = (
-        soup.title.get_text(" ", strip=True)
-        if soup.title else "Tidak diketahui"
+def get_json(url, params=None):
+    response = session.get(
+        url,
+        params=params,
+        timeout=20
     )
+    response.raise_for_status()
+    return response.json()
 
-    description = soup.find(
-        "meta",
-        attrs={"name": re.compile("^description$", re.I)}
-    )
 
-    description_text = (
-        description.get("content", "")
-        if description else ""
-    )
+def money(value):
+    if value is None:
+        return "Tidak tersedia"
 
-    # Ambil teks dari elemen yang berpotensi berisi tugas.
-    blocks = []
+    return f"${value:,.2f}"
 
-    for element in soup.find_all([
-        "h1", "h2", "h3", "h4",
-        "p", "button", "a", "li",
-        "label", "article"
-    ]):
-        text = element.get_text(" ", strip=True)
 
-        if text and len(text) >= 3:
-            blocks.append(text)
+def number(value):
+    if value is None:
+        return "Tidak tersedia"
 
-    links = []
+    return f"{value:,.0f}"
 
-    for a in soup.find_all("a", href=True):
-        label = a.get_text(" ", strip=True)
-        href = urljoin(final_url, a["href"])
 
-        if label and len(label) >= 3:
-            links.append({
-                "text": label,
-                "href": href
-            })
+def get_symbol(text):
+    text = text.upper().strip()
 
-    static_text = "\n".join(blocks)
+    text = text.replace("$", "")
+    text = text.replace("/", "")
 
-    # Coba baca konten JavaScript jika tersedia.
-    js_data = scan_javascript(final_url)
+    if text.endswith("USDT"):
+        text = text[:-4]
 
-    if js_data:
-        js_title, js_text, js_links = js_data
+    if not re.fullmatch(r"[A-Z0-9]{2,12}", text):
+        raise ValueError("Simbol coin tidak valid.")
 
-        if js_title:
-            title = js_title
+    return text + "USDT"
 
-        if js_text:
-            static_text += "\n" + js_text
 
-        for item in js_links:
-            if item.get("text") and item.get("href"):
-                links.append(item)
+# =====================================
+# BINANCE MARKET DATA
+# =====================================
 
-    content = (
-        title + "\n" +
-        description_text + "\n" +
-        static_text
+def get_price(symbol):
+    symbol = get_symbol(symbol)
+
+    data = get_json(
+        BINANCE + "/api/v3/ticker/24hr",
+        {"symbol": symbol}
     )
 
     return {
-        "title": title,
-        "url": final_url,
-        "content": content,
-        "links": links
+        "symbol": symbol,
+        "price": float(data["lastPrice"]),
+        "change": float(data["priceChangePercent"]),
+        "high": float(data["highPrice"]),
+        "low": float(data["lowPrice"]),
+        "volume": float(data["volume"]),
+        "quote_volume": float(data["quoteVolume"])
     }
 
 
-def extract_quests(page):
-    found = []
+def get_candles(symbol, interval="1h", limit=100):
+    symbol = get_symbol(symbol)
 
-    for link in page["links"]:
-        label = link["text"].strip()
-        href = link["href"]
+    data = get_json(
+        BINANCE + "/api/v3/klines",
+        {
+            "symbol": symbol,
+            "interval": interval,
+            "limit": limit
+        }
+    )
 
-        if len(label) < 3 or not valid_url(href):
-            continue
+    return [
+        {
+            "open": float(x[1]),
+            "high": float(x[2]),
+            "low": float(x[3]),
+            "close": float(x[4]),
+            "volume": float(x[5])
+        }
+        for x in data
+    ]
 
-        task_type = detect_type(label)
 
-        if task_type:
-            found.append({
-                "title": label[:200],
-                "type": task_type,
-                "url": href
-            })
+def get_top():
+    data = get_json(
+        BINANCE + "/api/v3/ticker/24hr"
+    )
 
-    for line in re.split(r"[\n\r]+", page["content"]):
-        line = re.sub(r"\s+", " ", line).strip()
+    coins = [
+        x for x in data
+        if x["symbol"].endswith("USDT")
+        and float(x["quoteVolume"]) > 1000000
+    ]
 
-        if len(line) < 5 or len(line) > 200:
-            continue
+    coins.sort(
+        key=lambda x: float(x["quoteVolume"]),
+        reverse=True
+    )
 
-        task_type = detect_type(line)
+    return coins[:10]
 
-        if task_type:
-            found.append({
-                "title": line,
-                "type": task_type,
-                "url": page["url"]
-            })
 
-    unique = {}
+# =====================================
+# TECHNICAL INDICATORS
+# =====================================
 
-    for item in found:
-        key = (
-            item["title"].lower(),
-            item["url"]
+def ema(values, period):
+    if len(values) < period:
+        return None
+
+    multiplier = 2 / (period + 1)
+
+    result = values[0]
+
+    for value in values[1:]:
+        result = (
+            value * multiplier
+            + result * (1 - multiplier)
         )
-        unique[key] = item
 
-    return list(unique.values())[:50]
+    return result
 
 
-# =========================
+def ema_series(values, period):
+    multiplier = 2 / (period + 1)
+    result = [values[0]]
+
+    for value in values[1:]:
+        result.append(
+            value * multiplier
+            + result[-1] * (1 - multiplier)
+        )
+
+    return result
+
+
+def rsi(values, period=14):
+    if len(values) < period + 1:
+        return None
+
+    changes = [
+        values[i] - values[i - 1]
+        for i in range(1, len(values))
+    ]
+
+    gains = [
+        max(change, 0)
+        for change in changes[-period:]
+    ]
+
+    losses = [
+        max(-change, 0)
+        for change in changes[-period:]
+    ]
+
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+
+    if avg_loss == 0:
+        return 100
+
+    rs = avg_gain / avg_loss
+
+    return 100 - (100 / (1 + rs))
+
+
+def macd(values):
+    if len(values) < 35:
+        return None
+
+    fast = ema_series(values, 12)
+    slow = ema_series(values, 26)
+
+    line = [
+        fast[i] - slow[i]
+        for i in range(len(values))
+    ]
+
+    signal = ema_series(line, 9)
+
+    return {
+        "line": line[-1],
+        "signal": signal[-1],
+        "histogram": line[-1] - signal[-1]
+    }
+
+
+# =====================================
+# TECHNICAL ANALYSIS
+# =====================================
+
+def analyze_market(symbol):
+    price = get_price(symbol)
+    candles = get_candles(symbol, "1h", 100)
+
+    closes = [x["close"] for x in candles]
+    highs = [x["high"] for x in candles]
+    lows = [x["low"] for x in candles]
+    volumes = [x["volume"] for x in candles]
+
+    current = closes[-1]
+
+    rsi_value = rsi(closes)
+    ema20 = ema(closes[-20:], 20)
+    ema50 = ema(closes[-50:], 50)
+    macd_value = macd(closes)
+
+    support = min(lows[-20:])
+    resistance = max(highs[-20:])
+
+    avg_volume = sum(volumes[-21:-1]) / 20
+    current_volume = volumes[-1]
+
+    volume_ratio = (
+        current_volume / avg_volume
+        if avg_volume else 0
+    )
+
+    if ema20 > ema50:
+        trend = "BULLISH"
+    elif ema20 < ema50:
+        trend = "BEARISH"
+    else:
+        trend = "NETRAL"
+
+    if rsi_value is None:
+        rsi_signal = "Data tidak cukup"
+    elif rsi_value >= 70:
+        rsi_signal = "Overbought"
+    elif rsi_value <= 30:
+        rsi_signal = "Oversold"
+    else:
+        rsi_signal = "Netral"
+
+    if macd_value:
+        if macd_value["histogram"] > 0:
+            macd_signal = "Momentum positif"
+        elif macd_value["histogram"] < 0:
+            macd_signal = "Momentum negatif"
+        else:
+            macd_signal = "Netral"
+    else:
+        macd_signal = "Data tidak cukup"
+
+    return {
+        "symbol": price["symbol"],
+        "price": price["price"],
+        "change": price["change"],
+        "high": price["high"],
+        "low": price["low"],
+        "trend": trend,
+        "rsi": rsi_value,
+        "rsi_signal": rsi_signal,
+        "ema20": ema20,
+        "ema50": ema50,
+        "macd": macd_value,
+        "macd_signal": macd_signal,
+        "support": support,
+        "resistance": resistance,
+        "volume_ratio": volume_ratio
+    }
+
+
+def format_analysis(data):
+    rsi_text = (
+        f"{data['rsi']:.2f}"
+        if data["rsi"] is not None
+        else "Tidak tersedia"
+    )
+
+    macd_text = (
+        f"{data['macd']['line']:.4f}"
+        if data["macd"]
+        else "Tidak tersedia"
+    )
+
+    histogram = (
+        f"{data['macd']['histogram']:.4f}"
+        if data["macd"]
+        else "Tidak tersedia"
+    )
+
+    return (
+        f"📊 ANALISIS SAGENTDROP\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"Coin: {data['symbol']}\n"
+        f"Harga: {money(data['price'])}\n"
+        f"Perubahan 24H: {data['change']:+.2f}%\n\n"
+
+        f"📈 TEKNIKAL (1 JAM)\n"
+        f"Trend: {data['trend']}\n"
+        f"RSI 14: {rsi_text}\n"
+        f"Sinyal RSI: {data['rsi_signal']}\n"
+        f"EMA 20: {money(data['ema20'])}\n"
+        f"EMA 50: {money(data['ema50'])}\n"
+        f"MACD: {macd_text}\n"
+        f"Histogram: {histogram}\n"
+        f"Sinyal MACD: {data['macd_signal']}\n\n"
+
+        f"🎯 LEVEL MARKET\n"
+        f"Support: {money(data['support'])}\n"
+        f"Resistance: {money(data['resistance'])}\n"
+        f"Volume relatif: {data['volume_ratio']:.2f}x\n\n"
+
+        f"📌 RINGKASAN\n"
+        f"High 24H: {money(data['high'])}\n"
+        f"Low 24H: {money(data['low'])}\n\n"
+
+        f"⚠️ Data teknikal berdasarkan candle 1H. "
+        f"Bukan jaminan arah harga atau sinyal "
+        f"untuk langsung melakukan transaksi."
+    )
+
+
+# =====================================
+# FUNDAMENTAL ANALYSIS
+# =====================================
+
+def fundamental_analysis(symbol):
+    symbol = symbol.upper().replace("USDT", "")
+
+    search = get_json(
+        COINGECKO + "/search",
+        {"query": symbol}
+    )
+
+    candidates = search.get("coins", [])
+
+    if not candidates:
+        raise ValueError("Coin tidak ditemukan di CoinGecko.")
+
+    coin = next(
+        (
+            x for x in candidates
+            if x.get("symbol", "").upper() == symbol
+        ),
+        candidates[0]
+    )
+
+    coin_id = coin["id"]
+
+    data = get_json(
+        COINGECKO + f"/coins/{coin_id}",
+        {
+            "localization": "false",
+            "tickers": "false",
+            "market_data": "true",
+            "community_data": "true",
+            "developer_data": "true",
+            "sparkline": "false"
+        }
+    )
+
+    market = data.get("market_data") or {}
+
+    circulating = market.get("circulating_supply")
+    total = market.get("total_supply")
+    maximum = market.get("max_supply")
+
+    description = (
+        data.get("description", {}).get("en", "")
+    )
+
+    description = re.sub(
+        r"<[^>]+>",
+        " ",
+        description
+    )
+
+    description = html.unescape(description)
+    description = re.sub(r"\s+", " ", description).strip()
+
+    return {
+        "name": data.get("name"),
+        "symbol": data.get("symbol", "").upper(),
+        "rank": data.get("market_cap_rank"),
+        "market_cap": market.get("market_cap", {}).get("usd"),
+        "volume": market.get("total_volume", {}).get("usd"),
+        "change": market.get("price_change_percentage_24h"),
+        "fdv": market.get("fully_diluted_valuation", {}).get("usd"),
+        "circulating": circulating,
+        "total": total,
+        "maximum": maximum,
+        "description": description[:1000]
+    }
+
+
+def format_fundamental(data):
+    return (
+        f"🔎 FUNDAMENTAL ANALYSIS\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"Project: {data['name']}\n"
+        f"Ticker: {data['symbol']}\n"
+        f"Market Cap Rank: #{data['rank'] or '-'}\n\n"
+
+        f"💰 MARKET DATA\n"
+        f"Market Cap: {money(data['market_cap'])}\n"
+        f"FDV: {money(data['fdv'])}\n"
+        f"Volume 24H: {money(data['volume'])}\n"
+        f"Perubahan 24H: "
+        f"{data['change'] if data['change'] is not None else 'N/A'}%\n\n"
+
+        f"🪙 TOKENOMICS\n"
+        f"Circulating Supply: {number(data['circulating'])}\n"
+        f"Total Supply: {number(data['total'])}\n"
+        f"Max Supply: {number(data['maximum'])}\n\n"
+
+        f"📖 DESKRIPSI PROYEK\n"
+        f"{data['description'] or 'Deskripsi tidak tersedia.'}\n\n"
+
+        f"⚠️ Data bersumber dari CoinGecko. "
+        f"Market cap dan supply bukan penilaian "
+        f"otomatis bahwa token layak dibeli."
+    )
+
+
+# =====================================
 # TELEGRAM COMMANDS
-# =========================
+# =====================================
 
 @bot.message_handler(commands=["start"])
 def start(message):
+    text = (
+        "🤖 SAGENTDROP V5 AKTIF\n\n"
+        "Crypto Assistant dan Market Analyst.\n\n"
+        "/price BTC - Harga coin\n"
+        "/analyze BTC - Analisis teknikal\n"
+        "/fund BTC - Fundamental proyek\n"
+        "/top - Top volume USDT\n"
+        "/status - Status sistem\n"
+        "/help - Panduan\n\n"
+        "Contoh:\n"
+        "/analyze BTC\n"
+        "/fund ETH\n\n"
+        "Kamu juga bisa mengirim pesan biasa."
+    )
+
+    bot.reply_to(message, text)
+    save_chat(message.chat.id, "assistant", text)
+
+
+@bot.message_handler(commands=["help"])
+def help_command(message):
     bot.reply_to(
         message,
-        "🤖 SAGENTDROP V4 AKTIF\n\n"
-        "Kirim link airdrop untuk disimpan.\n\n"
-        "/status - Status bot\n"
-        "/queue - Daftar airdrop\n"
-        "/scan ID - Scan website\n"
-        "/tasks ID - Daftar quest\n"
-        "/done ID_QUEST - Catat quest selesai\n\n"
-        "Bot membaca dan mengelola quest. "
-        "Pengerjaan tindakan akun dan verifikasi "
-        "tetap memerlukan persetujuan pengguna."
+        "📚 PANDUAN SAGENTDROP\n\n"
+        "/price BTC\n"
+        "/analyze BTC\n"
+        "/fund BTC\n"
+        "/top\n"
+        "/status\n\n"
+        "Market data: Binance\n"
+        "Fundamental: CoinGecko\n"
+        "API Key pribadi: Tidak diperlukan."
     )
 
 
 @bot.message_handler(commands=["status"])
-def status(message):
+def status_command(message):
     try:
         query("SELECT 1")
+
         bot.reply_to(
             message,
-            "🟢 Agent aktif\n"
+            "🟢 SAGENTDROP ONLINE\n"
             "Database: Terhubung\n"
-            f"Playwright: {'Tersedia' if sync_playwright else 'Tidak tersedia'}"
+            "Binance: Siap diperiksa\n"
+            "CoinGecko: Siap diperiksa\n"
+            "Engine teknikal: Aktif\n"
+            "AI generatif: Belum terhubung"
         )
+
     except Exception as error:
-        bot.reply_to(message, f"Database error: {error}")
-
-
-@bot.message_handler(commands=["queue"])
-def queue(message):
-    rows = query("""
-        SELECT id, url, status
-        FROM airdrops
-        WHERE chat_id = %s
-        ORDER BY id DESC
-        LIMIT 20
-    """, (message.chat.id,), True)
-
-    if not rows:
-        bot.reply_to(message, "Belum ada link airdrop.")
-        return
-
-    output = "📋 DAFTAR AIRDROP\n\n"
-
-    for airdrop_id, url, status_text in rows:
-        output += (
-            f"#{airdrop_id}\n"
-            f"{url}\n"
-            f"Status: {status_text}\n\n"
+        bot.reply_to(
+            message,
+            f"❌ Database bermasalah: {str(error)[:300]}"
         )
 
-    bot.reply_to(message, output[:4000])
 
-
-@bot.message_handler(commands=["scan"])
-def scan_command(message):
+@bot.message_handler(commands=["price"])
+def price_command(message):
     parts = message.text.split()
 
-    if len(parts) != 2 or not parts[1].isdigit():
-        bot.reply_to(message, "Gunakan /scan ID")
+    if len(parts) != 2:
+        bot.reply_to(message, "Gunakan /price BTC")
         return
-
-    airdrop_id = int(parts[1])
-    link = get_link(message.chat.id, airdrop_id)
-
-    if not link:
-        bot.reply_to(message, "ID airdrop tidak ditemukan.")
-        return
-
-    bot.reply_to(message, "🔍 Sedang membaca website...")
 
     try:
-        page = analyze_page(link[1])
-        quests = extract_quests(page)
+        data = get_price(parts[1])
 
-        for item in quests:
-            save_quest(
-                message.chat.id,
-                airdrop_id,
-                item["title"],
-                item["type"],
-                item["url"]
+        text = (
+            f"💰 {data['symbol']}\n\n"
+            f"Harga: {money(data['price'])}\n"
+            f"Perubahan 24H: {data['change']:+.2f}%\n"
+            f"High: {money(data['high'])}\n"
+            f"Low: {money(data['low'])}\n"
+            f"Volume: {data['volume']:,.2f}"
+        )
+
+        bot.reply_to(message, text)
+
+    except Exception as error:
+        bot.reply_to(message, f"❌ Gagal mengambil harga:\n{str(error)[:500]}")
+
+
+@bot.message_handler(commands=["analyze"])
+def analyze_command(message):
+    parts = message.text.split()
+
+    if len(parts) < 2:
+        bot.reply_to(message, "Gunakan /analyze BTC")
+        return
+
+    bot.send_chat_action(message.chat.id, "typing")
+
+    try:
+        data = analyze_market(parts[1])
+        text = format_analysis(data)
+
+        bot.reply_to(message, text)
+        save_chat(message.chat.id, "assistant", text)
+
+    except Exception as error:
+        bot.reply_to(
+            message,
+            f"❌ Analisis gagal:\n{str(error)[:700]}"
+        )
+
+
+@bot.message_handler(commands=["fund"])
+def fund_command(message):
+    parts = message.text.split()
+
+    if len(parts) < 2:
+        bot.reply_to(message, "Gunakan /fund BTC")
+        return
+
+    bot.send_chat_action(message.chat.id, "typing")
+
+    try:
+        data = fundamental_analysis(parts[1])
+        text = format_fundamental(data)
+
+        bot.reply_to(message, text)
+        save_chat(message.chat.id, "assistant", text)
+
+    except Exception as error:
+        bot.reply_to(
+            message,
+            f"❌ Fundamental gagal:\n{str(error)[:700]}"
+        )
+
+
+@bot.message_handler(commands=["top"])
+def top_command(message):
+    try:
+        coins = get_top()
+
+        output = "🔥 TOP 10 VOLUME USDT\n\n"
+
+        for i, coin in enumerate(coins, 1):
+            output += (
+                f"{i}. {coin['symbol']}\n"
+                f"Harga: ${float(coin['lastPrice']):,.6f}\n"
+                f"24H: {float(coin['priceChangePercent']):+.2f}%\n"
+                f"Volume: ${float(coin['quoteVolume']):,.0f}\n\n"
             )
 
-        status_text = (
-            "Quest ditemukan" if quests
-            else "Quest belum terdeteksi"
-        )
-
-        query("""
-            UPDATE airdrops
-            SET status = %s, result = %s
-            WHERE id = %s AND chat_id = %s
-        """, (
-            status_text,
-            f"Website: {page['title']}\n"
-            f"Quest terdeteksi: {len(quests)}",
-            airdrop_id,
-            message.chat.id
-        ))
-
-        bot.send_message(
-            message.chat.id,
-            f"📊 HASIL SCAN #{airdrop_id}\n\n"
-            f"Website: {page['title']}\n"
-            f"Quest terdeteksi: {len(quests)}\n\n"
-            f"Ketik /tasks {airdrop_id} untuk melihat hasil."
-        )
+        bot.reply_to(message, output[:4000])
 
     except Exception as error:
-        try:
-            query("""
-                UPDATE airdrops
-                SET status = 'Gagal diperiksa', result = %s
-                WHERE id = %s AND chat_id = %s
-            """, (
-                str(error)[:1000],
-                airdrop_id,
-                message.chat.id
-            ))
-        except Exception:
-            pass
-
-        bot.send_message(
-            message.chat.id,
-            f"❌ Scan gagal:\n{str(error)[:1000]}"
-        )
-
-
-@bot.message_handler(commands=["tasks"])
-def tasks_command(message):
-    parts = message.text.split()
-
-    if len(parts) != 2 or not parts[1].isdigit():
-        bot.reply_to(message, "Gunakan /tasks ID")
-        return
-
-    airdrop_id = int(parts[1])
-
-    if not get_link(message.chat.id, airdrop_id):
-        bot.reply_to(message, "ID airdrop tidak ditemukan.")
-        return
-
-    rows = get_quests(message.chat.id, airdrop_id)
-
-    if not rows:
         bot.reply_to(
             message,
-            "Belum ada quest. Jalankan /scan ID dahulu."
-        )
-        return
-
-    output = f"📝 DAFTAR QUEST AIRDROP #{airdrop_id}\n\n"
-
-    for task_id, title, task_type, task_url, task_status in rows:
-        output += (
-            f"Quest ID: {task_id}\n"
-            f"Tugas: {title}\n"
-            f"Jenis: {task_type}\n"
-            f"Status: {task_status}\n"
-            f"Link: {task_url}\n\n"
+            f"❌ Gagal mengambil market: {str(error)[:500]}"
         )
 
-    bot.reply_to(message, output[:4000])
 
-
-@bot.message_handler(commands=["done"])
-def done_command(message):
-    parts = message.text.split()
-
-    if len(parts) != 2 or not parts[1].isdigit():
-        bot.reply_to(message, "Gunakan /done ID_QUEST")
-        return
-
-    quest_id = int(parts[1])
-
-    rows = query("""
-        UPDATE quest_tasks
-        SET status = 'Selesai (dikonfirmasi pengguna)'
-        WHERE id = %s AND chat_id = %s
-        RETURNING title
-    """, (quest_id, message.chat.id), True)
-
-    if not rows:
-        bot.reply_to(
-            message,
-            "Quest tidak ditemukan. Gunakan ID Quest dari /tasks."
-        )
-        return
-
-    bot.reply_to(
-        message,
-        "✅ Status berhasil dicatat.\n\n"
-        f"Quest: {rows[0][0]}\n\n"
-        "Pastikan tugas benar-benar sudah dikerjakan "
-        "dan diverifikasi oleh platform."
-    )
-
-
-# =========================
-# RECEIVE LINKS
-# =========================
+# =====================================
+# NORMAL CONVERSATION
+# =====================================
 
 @bot.message_handler(
-    func=lambda m: True,
-    content_types=["text"]
+    content_types=["text"],
+    func=lambda m: not m.text.startswith("/")
 )
-def receive_link(message):
-    match = re.search(r"https?://\S+", message.text)
+def normal_chat(message):
+    text = message.text.strip()
+    lower = text.lower()
 
-    if not match:
-        bot.reply_to(
-            message,
-            "Kirim link airdrop yang ingin dianalisis."
-        )
-        return
+    save_chat(message.chat.id, "user", text)
 
-    url = match.group(0).rstrip(".,!?)]}")
-
-    if not valid_url(url):
-        bot.reply_to(message, "Link tidak valid atau tidak aman.")
-        return
-
-    try:
-        airdrop_id = save_link(message.chat.id, url)
-
-        bot.reply_to(
-            message,
-            f"✅ Link berhasil disimpan.\n\n"
-            f"ID: #{airdrop_id}\n"
-            f"Link: {url}\n\n"
-            f"Ketik /scan {airdrop_id} untuk memindai."
+    if any(x in lower for x in [
+        "halo", "hai", "hello", "hi", "pagi",
+        "siang", "sore", "malam"
+    ]):
+        answer = (
+            "Halo! Saya Sagentdrop.\n\n"
+            "Saya siap menemani percakapan dan "
+            "membantu analisis market crypto.\n\n"
+            "Coba /help untuk melihat kemampuan saya."
         )
 
-    except Exception as error:
-        bot.reply_to(message, f"Gagal menyimpan: {error}")
+    elif any(x in lower for x in [
+        "terima kasih", "makasih", "thanks"
+    ]):
+        answer = "Sama-sama! Ada hal lain yang ingin kamu bahas?"
+
+    elif any(x in lower for x in [
+        "siapa kamu", "kamu siapa"
+    ]):
+        answer = (
+            "Saya Sagentdrop, Crypto Assistant "
+            "yang membantu membaca data market, "
+            "analisis teknikal, dan fundamental."
+        )
+
+    elif any(x in lower for x in [
+        "analisis", "analisa", "harga", "chart",
+        "market", "bitcoin", "btc", "ethereum", "eth"
+    ]):
+        answer = (
+            "Saya bisa membantu analisis market.\n\n"
+            "Gunakan:\n"
+            "/price BTC\n"
+            "/analyze BTC\n"
+            "/fund BTC\n\n"
+            "Kirim simbol coin yang ingin dianalisis."
+        )
+
+    else:
+        answer = (
+            "Pesan kamu sudah saya terima.\n\n"
+            "Saat ini mode percakapan saya masih "
+            "berbasis aturan, belum menggunakan "
+            "model AI generatif seperti ChatGPT.\n\n"
+            "Namun saya bisa membantu membaca "
+            "data dan menganalisis market crypto.\n\n"
+            "Ketik /help untuk melihat perintah."
+        )
+
+    save_chat(message.chat.id, "assistant", answer)
+    bot.reply_to(message, answer)
 
 
-# =========================
-# RUN BOT
-# =========================
+# =====================================
+# START SYSTEM
+# =====================================
 
 if __name__ == "__main__":
     init_db()
 
-    print("Sagentdrop V4 aktif.")
+    print("SAGENTDROP V5 STARTED")
 
     while True:
         try:
             bot.infinity_polling(
                 timeout=30,
-                long_polling_timeout=30
+                long_polling_timeout=30,
+                skip_pending=True
             )
+
         except Exception as error:
-            print("Bot error:", error)
+            print("BOT ERROR:", error)
             time.sleep(5)
-        
+    
