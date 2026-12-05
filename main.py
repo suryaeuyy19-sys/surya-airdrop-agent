@@ -3,16 +3,18 @@ import os
 import re
 import time
 import html
+import logging
 import requests
 import telebot
 import psycopg2
 
-from datetime import datetime
+from datetime import datetime, timezone
+from collections import defaultdict
 
-# =====================================
-# SAGENTDROP CRYPTO ASSISTANT
-# VERSION 5.0
-# =====================================
+# ==================================================
+# SAGENTDROP V6 - CRYPTO MARKET ANALYST
+# No personal API key required
+# ==================================================
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -22,40 +24,85 @@ if not TOKEN or not DATABASE_URL:
 
 bot = telebot.TeleBot(TOKEN)
 
-BINANCE = "https://api.binance.com"
-COINGECKO = "https://api.coingecko.com/api/v3"
-
-HEADERS = {
-    "User-Agent": "Sagentdrop-Crypto-Assistant/5.0"
-}
+CG = "https://api.coingecko.com/api/v3"
+HEADERS = {"User-Agent": "Sagentdrop/6.0"}
 
 session = requests.Session()
 session.headers.update(HEADERS)
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
 
-# =====================================
+logger = logging.getLogger("Sagentdrop")
+
+COIN_CACHE = {}
+REQUEST_CACHE = {}
+COOLDOWN = 2
+
+
+# ==================================================
+# HTTP
+# ==================================================
+
+def get_json(url, params=None):
+    try:
+        response = session.get(
+            url,
+            params=params,
+            timeout=25
+        )
+
+        if response.status_code == 429:
+            raise RuntimeError(
+                "CoinGecko membatasi permintaan (HTTP 429). "
+                "Tunggu sebentar lalu coba kembali."
+            )
+
+        response.raise_for_status()
+        return response.json()
+
+    except requests.exceptions.Timeout:
+        raise RuntimeError("Koneksi ke penyedia data mengalami timeout.")
+
+    except requests.exceptions.ConnectionError:
+        raise RuntimeError("Railway gagal terhubung ke penyedia data.")
+
+    except requests.exceptions.HTTPError as error:
+        raise RuntimeError(
+            f"Server data mengembalikan HTTP "
+            f"{response.status_code}: {str(error)[:200]}"
+        )
+
+
+# ==================================================
 # DATABASE
-# =====================================
+# ==================================================
 
 def db():
     return psycopg2.connect(
         DATABASE_URL,
         connect_timeout=15,
-        application_name="SagentdropV5"
+        application_name="SagentdropV6"
     )
 
 
 def query(sql, params=(), fetch=False):
     conn = db()
+
     try:
         with conn.cursor() as cur:
             cur.execute(sql, params)
             result = cur.fetchall() if fetch else None
+
         conn.commit()
         return result
+
     except Exception:
         conn.rollback()
         raise
+
     finally:
         conn.close()
 
@@ -71,152 +118,210 @@ def init_db():
         )
     """)
 
+    query("""
+        CREATE INDEX IF NOT EXISTS idx_chat_history
+        ON chat_history (chat_id, id DESC)
+    """)
+
 
 def save_chat(chat_id, role, content):
     query("""
         INSERT INTO chat_history (chat_id, role, content)
         VALUES (%s, %s, %s)
-    """, (chat_id, role, content))
+    """, (chat_id, role, content[:10000]))
 
 
-# =====================================
-# HTTP
-# =====================================
+def get_history(chat_id, limit=10):
+    return query("""
+        SELECT role, content
+        FROM chat_history
+        WHERE chat_id = %s
+        ORDER BY id DESC
+        LIMIT %s
+    """, (chat_id, limit), True)
 
-def get_json(url, params=None):
-    response = session.get(
-        url,
-        params=params,
-        timeout=20
-    )
-    response.raise_for_status()
-    return response.json()
 
+# ==================================================
+# GENERAL UTILITIES
+# ==================================================
 
 def money(value):
     if value is None:
-        return "Tidak tersedia"
+        return "N/A"
+
+    return f"${float(value):,.2f}"
+
+
+def compact(value):
+    if value is None:
+        return "N/A"
+
+    value = float(value)
+
+    if abs(value) >= 1_000_000_000:
+        return f"${value / 1_000_000_000:.2f}B"
+
+    if abs(value) >= 1_000_000:
+        return f"${value / 1_000_000:.2f}M"
+
+    if abs(value) >= 1_000:
+        return f"${value / 1_000:.2f}K"
 
     return f"${value:,.2f}"
 
 
-def number(value):
-    if value is None:
-        return "Tidak tersedia"
+def clean_symbol(text):
+    symbol = text.upper().strip()
+    symbol = symbol.replace("$", "")
+    symbol = symbol.replace("/", "")
 
-    return f"{value:,.0f}"
+    if symbol.endswith("USDT"):
+        symbol = symbol[:-4]
 
-
-def get_symbol(text):
-    text = text.upper().strip()
-
-    text = text.replace("$", "")
-    text = text.replace("/", "")
-
-    if text.endswith("USDT"):
-        text = text[:-4]
-
-    if not re.fullmatch(r"[A-Z0-9]{2,12}", text):
+    if not re.fullmatch(r"[A-Z0-9]{2,15}", symbol):
         raise ValueError("Simbol coin tidak valid.")
 
-    return text + "USDT"
+    return symbol
 
 
-# =====================================
-# BINANCE MARKET DATA
-# =====================================
+# ==================================================
+# COINGECKO COIN IDENTIFICATION
+# ==================================================
 
-def get_price(symbol):
-    symbol = get_symbol(symbol)
+def get_coin_id(symbol):
+    symbol = clean_symbol(symbol)
+
+    if symbol in COIN_CACHE:
+        return COIN_CACHE[symbol]
 
     data = get_json(
-        BINANCE + "/api/v3/ticker/24hr",
-        {"symbol": symbol}
+        CG + "/search",
+        {"query": symbol}
     )
 
+    coins = data.get("coins", [])
+
+    matches = [
+        coin for coin in coins
+        if coin.get("symbol", "").upper() == symbol
+    ]
+
+    if not matches:
+        raise ValueError(
+            f"Coin {symbol} tidak ditemukan di CoinGecko."
+        )
+
+    matches.sort(
+        key=lambda coin: coin.get("market_cap_rank") or 999999
+    )
+
+    selected = matches[0]["id"]
+    COIN_CACHE[symbol] = selected
+
+    return selected
+
+
+# ==================================================
+# MARKET DATA
+# ==================================================
+
+def get_market_coin(symbol):
+    symbol = clean_symbol(symbol)
+    cid = get_coin_id(symbol)
+
+    data = get_json(
+        CG + "/coins/markets",
+        {
+            "vs_currency": "usd",
+            "ids": cid,
+            "price_change_percentage": "24h,7d,30d"
+        }
+    )
+
+    if not data:
+        raise ValueError("Data market tidak ditemukan.")
+
+    coin = data[0]
+
     return {
-        "symbol": symbol,
-        "price": float(data["lastPrice"]),
-        "change": float(data["priceChangePercent"]),
-        "high": float(data["highPrice"]),
-        "low": float(data["lowPrice"]),
-        "volume": float(data["volume"]),
-        "quote_volume": float(data["quoteVolume"])
+        "id": cid,
+        "name": coin.get("name"),
+        "symbol": coin.get("symbol", "").upper(),
+        "price": coin.get("current_price"),
+        "change24": coin.get("price_change_percentage_24h"),
+        "change7": coin.get("price_change_percentage_7d_in_currency"),
+        "change30": coin.get("price_change_percentage_30d_in_currency"),
+        "high24": coin.get("high_24h"),
+        "low24": coin.get("low_24h"),
+        "volume": coin.get("total_volume"),
+        "market_cap": coin.get("market_cap"),
+        "rank": coin.get("market_cap_rank"),
+        "circulating": coin.get("circulating_supply"),
+        "total": coin.get("total_supply"),
+        "maximum": coin.get("max_supply"),
+        "ath": coin.get("ath"),
+        "ath_change": coin.get("ath_change_percentage"),
+        "atl": coin.get("atl")
     }
 
 
-def get_candles(symbol, interval="1h", limit=100):
-    symbol = get_symbol(symbol)
-
+def get_history_prices(coin_id):
     data = get_json(
-        BINANCE + "/api/v3/klines",
+        CG + f"/coins/{coin_id}/market_chart",
         {
-            "symbol": symbol,
-            "interval": interval,
-            "limit": limit
+            "vs_currency": "usd",
+            "days": 30
         }
     )
 
-    return [
-        {
-            "open": float(x[1]),
-            "high": float(x[2]),
-            "low": float(x[3]),
-            "close": float(x[4]),
-            "volume": float(x[5])
-        }
-        for x in data
-    ]
+    prices = data.get("prices", [])
+    volumes = data.get("total_volumes", [])
+
+    if len(prices) < 30:
+        raise ValueError("Data historis belum mencukupi.")
+
+    return prices, volumes
 
 
-def get_top():
-    data = get_json(
-        BINANCE + "/api/v3/ticker/24hr"
+# ==================================================
+# PRICE COMMAND DATA
+# ==================================================
+
+def price_report(symbol):
+    coin = get_market_coin(symbol)
+
+    return (
+        f"💰 MARKET PRICE\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"Coin: {coin['name']} ({coin['symbol']})\n"
+        f"Price: {money(coin['price'])}\n\n"
+        f"24H: {coin['change24'] or 0:+.2f}%\n"
+        f"7D: {coin['change7'] or 0:+.2f}%\n"
+        f"30D: {coin['change30'] or 0:+.2f}%\n\n"
+        f"High 24H: {money(coin['high24'])}\n"
+        f"Low 24H: {money(coin['low24'])}\n"
+        f"Volume 24H: {compact(coin['volume'])}\n"
+        f"Market Cap: {compact(coin['market_cap'])}\n"
+        f"Rank: #{coin['rank'] or 'N/A'}\n\n"
+        f"Source: CoinGecko"
     )
 
-    coins = [
-        x for x in data
-        if x["symbol"].endswith("USDT")
-        and float(x["quoteVolume"]) > 1000000
-    ]
 
-    coins.sort(
-        key=lambda x: float(x["quoteVolume"]),
-        reverse=True
-    )
-
-    return coins[:10]
-
-
-# =====================================
+# ==================================================
 # TECHNICAL INDICATORS
-# =====================================
+# ==================================================
 
 def ema(values, period):
     if len(values) < period:
         return None
 
+    result = sum(values[:period]) / period
     multiplier = 2 / (period + 1)
 
-    result = values[0]
-
-    for value in values[1:]:
+    for value in values[period:]:
         result = (
             value * multiplier
             + result * (1 - multiplier)
-        )
-
-    return result
-
-
-def ema_series(values, period):
-    multiplier = 2 / (period + 1)
-    result = [values[0]]
-
-    for value in values[1:]:
-        result.append(
-            value * multiplier
-            + result[-1] * (1 - multiplier)
         )
 
     return result
@@ -231,18 +336,20 @@ def rsi(values, period=14):
         for i in range(1, len(values))
     ]
 
-    gains = [
-        max(change, 0)
-        for change in changes[-period:]
-    ]
+    gains = [max(x, 0) for x in changes]
+    losses = [max(-x, 0) for x in changes]
 
-    losses = [
-        max(-change, 0)
-        for change in changes[-period:]
-    ]
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
 
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
+    for i in range(period, len(gains)):
+        avg_gain = (
+            avg_gain * (period - 1) + gains[i]
+        ) / period
+
+        avg_loss = (
+            avg_loss * (period - 1) + losses[i]
+        ) / period
 
     if avg_loss == 0:
         return 100
@@ -250,6 +357,28 @@ def rsi(values, period=14):
     rs = avg_gain / avg_loss
 
     return 100 - (100 / (1 + rs))
+
+
+def ema_series(values, period):
+    if len(values) < period:
+        return []
+
+    result = [None] * (period - 1)
+
+    current = sum(values[:period]) / period
+    result.append(current)
+
+    multiplier = 2 / (period + 1)
+
+    for value in values[period:]:
+        current = (
+            value * multiplier
+            + current * (1 - multiplier)
+        )
+
+        result.append(current)
+
+    return result
 
 
 def macd(values):
@@ -261,174 +390,222 @@ def macd(values):
 
     line = [
         fast[i] - slow[i]
+        if fast[i] is not None and slow[i] is not None
+        else None
         for i in range(len(values))
     ]
 
-    signal = ema_series(line, 9)
+    valid = [x for x in line if x is not None]
+
+    if len(valid) < 9:
+        return None
+
+    signal_values = ema_series(valid, 9)
+
+    macd_line = valid[-1]
+    signal = signal_values[-1]
 
     return {
-        "line": line[-1],
-        "signal": signal[-1],
-        "histogram": line[-1] - signal[-1]
+        "line": macd_line,
+        "signal": signal,
+        "histogram": macd_line - signal
     }
 
 
-# =====================================
-# TECHNICAL ANALYSIS
-# =====================================
+# ==================================================
+# HISTORICAL PRICE RESAMPLING
+# ==================================================
 
-def analyze_market(symbol):
-    price = get_price(symbol)
-    candles = get_candles(symbol, "1h", 100)
+def build_bars(prices, hours):
+    buckets = defaultdict(list)
+    duration = hours * 3600 * 1000
 
-    closes = [x["close"] for x in candles]
-    highs = [x["high"] for x in candles]
-    lows = [x["low"] for x in candles]
-    volumes = [x["volume"] for x in candles]
+    for timestamp, price in prices:
+        bucket = int(timestamp // duration)
+        buckets[bucket].append(float(price))
+
+    bars = []
+
+    for bucket in sorted(buckets):
+        values = buckets[bucket]
+
+        bars.append({
+            "open": values[0],
+            "high": max(values),
+            "low": min(values),
+            "close": values[-1]
+        })
+
+    return bars
+
+
+def timeframe_analysis(prices, hours):
+    bars = build_bars(prices, hours)
+
+    closes = [bar["close"] for bar in bars]
+
+    if len(closes) < 15:
+        return None
 
     current = closes[-1]
 
-    rsi_value = rsi(closes)
-    ema20 = ema(closes[-20:], 20)
-    ema50 = ema(closes[-50:], 50)
-    macd_value = macd(closes)
-
-    support = min(lows[-20:])
-    resistance = max(highs[-20:])
-
-    avg_volume = sum(volumes[-21:-1]) / 20
-    current_volume = volumes[-1]
-
-    volume_ratio = (
-        current_volume / avg_volume
-        if avg_volume else 0
+    support = min(
+        bar["low"] for bar in bars[-20:]
     )
 
-    if ema20 > ema50:
-        trend = "BULLISH"
-    elif ema20 < ema50:
-        trend = "BEARISH"
+    resistance = max(
+        bar["high"] for bar in bars[-20:]
+    )
+
+    rsi_value = rsi(closes)
+    ema20 = ema(closes, 20)
+    ema50 = ema(closes, 50)
+    ema200 = ema(closes, 200)
+    macd_value = macd(closes)
+
+    if ema20 is not None and ema50 is not None:
+        if current > ema20 > ema50:
+            trend = "BULLISH KUAT"
+        elif current > ema20:
+            trend = "BULLISH LEMAH"
+        elif current < ema20 < ema50:
+            trend = "BEARISH KUAT"
+        elif current < ema20:
+            trend = "BEARISH LEMAH"
+        else:
+            trend = "NETRAL"
     else:
-        trend = "NETRAL"
+        trend = "DATA TERBATAS"
 
     if rsi_value is None:
-        rsi_signal = "Data tidak cukup"
+        rsi_signal = "N/A"
     elif rsi_value >= 70:
-        rsi_signal = "Overbought"
+        rsi_signal = "OVERBOUGHT"
     elif rsi_value <= 30:
-        rsi_signal = "Oversold"
+        rsi_signal = "OVERSOLD"
     else:
-        rsi_signal = "Netral"
+        rsi_signal = "NETRAL"
 
-    if macd_value:
-        if macd_value["histogram"] > 0:
-            macd_signal = "Momentum positif"
-        elif macd_value["histogram"] < 0:
-            macd_signal = "Momentum negatif"
-        else:
-            macd_signal = "Netral"
+    if macd_value is None:
+        macd_signal = "N/A"
+    elif macd_value["histogram"] > 0:
+        macd_signal = "MOMENTUM POSITIF"
+    elif macd_value["histogram"] < 0:
+        macd_signal = "MOMENTUM NEGATIF"
     else:
-        macd_signal = "Data tidak cukup"
+        macd_signal = "NETRAL"
 
     return {
-        "symbol": price["symbol"],
-        "price": price["price"],
-        "change": price["change"],
-        "high": price["high"],
-        "low": price["low"],
+        "bars": len(bars),
+        "price": current,
         "trend": trend,
         "rsi": rsi_value,
         "rsi_signal": rsi_signal,
         "ema20": ema20,
         "ema50": ema50,
+        "ema200": ema200,
         "macd": macd_value,
         "macd_signal": macd_signal,
         "support": support,
-        "resistance": resistance,
-        "volume_ratio": volume_ratio
+        "resistance": resistance
     }
+
+
+def analyze_market(symbol, timeframe="1h"):
+    intervals = {
+        "1h": 1,
+        "4h": 4,
+        "1d": 24
+    }
+
+    if timeframe not in intervals:
+        raise ValueError("Timeframe tersedia: 1h, 4h, 1d.")
+
+    coin = get_market_coin(symbol)
+    prices, volumes = get_history_prices(coin["id"])
+
+    result = timeframe_analysis(
+        prices,
+        intervals[timeframe]
+    )
+
+    if not result:
+        raise ValueError("Data historis tidak cukup.")
+
+    result["coin"] = coin
+    result["timeframe"] = timeframe
+    result["sample_count"] = len(prices)
+
+    return result
 
 
 def format_analysis(data):
     rsi_text = (
         f"{data['rsi']:.2f}"
         if data["rsi"] is not None
-        else "Tidak tersedia"
+        else "N/A"
     )
 
+    macd_data = data["macd"]
+
     macd_text = (
-        f"{data['macd']['line']:.4f}"
-        if data["macd"]
-        else "Tidak tersedia"
+        f"{macd_data['line']:.4f}"
+        if macd_data else "N/A"
     )
 
     histogram = (
-        f"{data['macd']['histogram']:.4f}"
-        if data["macd"]
-        else "Tidak tersedia"
+        f"{macd_data['histogram']:.4f}"
+        if macd_data else "N/A"
     )
+
+    coin = data["coin"]
 
     return (
-        f"📊 ANALISIS SAGENTDROP\n"
+        f"📊 SAGENTDROP TECHNICAL ANALYSIS\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"Coin: {data['symbol']}\n"
-        f"Harga: {money(data['price'])}\n"
-        f"Perubahan 24H: {data['change']:+.2f}%\n\n"
+        f"Coin: {coin['name']} ({coin['symbol']})\n"
+        f"Price: {money(coin['price'])}\n"
+        f"24H Change: {coin['change24'] or 0:+.2f}%\n"
+        f"Timeframe: {data['timeframe']}\n\n"
 
-        f"📈 TEKNIKAL (1 JAM)\n"
+        f"📈 MARKET TREND\n"
         f"Trend: {data['trend']}\n"
         f"RSI 14: {rsi_text}\n"
-        f"Sinyal RSI: {data['rsi_signal']}\n"
+        f"RSI Signal: {data['rsi_signal']}\n"
+        f"MACD: {macd_text}\n"
+        f"MACD Histogram: {histogram}\n"
+        f"MACD Signal: {data['macd_signal']}\n\n"
+
+        f"📉 MOVING AVERAGES\n"
         f"EMA 20: {money(data['ema20'])}\n"
         f"EMA 50: {money(data['ema50'])}\n"
-        f"MACD: {macd_text}\n"
-        f"Histogram: {histogram}\n"
-        f"Sinyal MACD: {data['macd_signal']}\n\n"
+        f"EMA 200: {money(data['ema200'])}\n\n"
 
-        f"🎯 LEVEL MARKET\n"
-        f"Support: {money(data['support'])}\n"
-        f"Resistance: {money(data['resistance'])}\n"
-        f"Volume relatif: {data['volume_ratio']:.2f}x\n\n"
+        f"🎯 PRICE LEVELS\n"
+        f"Support sample: {money(data['support'])}\n"
+        f"Resistance sample: {money(data['resistance'])}\n\n"
 
-        f"📌 RINGKASAN\n"
-        f"High 24H: {money(data['high'])}\n"
-        f"Low 24H: {money(data['low'])}\n\n"
+        f"📊 MARKET DATA\n"
+        f"Market Cap: {compact(coin['market_cap'])}\n"
+        f"Volume 24H: {compact(coin['volume'])}\n"
+        f"Historical samples: {data['sample_count']}\n\n"
 
-        f"⚠️ Data teknikal berdasarkan candle 1H. "
-        f"Bukan jaminan arah harga atau sinyal "
-        f"untuk langsung melakukan transaksi."
+        f"⚠️ Historical price samples are not "
+        f"exchange OHLC candles. Support and resistance "
+        f"are approximate sample ranges. "
+        f"Not financial advice."
     )
 
 
-# =====================================
+# ==================================================
 # FUNDAMENTAL ANALYSIS
-# =====================================
+# ==================================================
 
 def fundamental_analysis(symbol):
-    symbol = symbol.upper().replace("USDT", "")
-
-    search = get_json(
-        COINGECKO + "/search",
-        {"query": symbol}
-    )
-
-    candidates = search.get("coins", [])
-
-    if not candidates:
-        raise ValueError("Coin tidak ditemukan di CoinGecko.")
-
-    coin = next(
-        (
-            x for x in candidates
-            if x.get("symbol", "").upper() == symbol
-        ),
-        candidates[0]
-    )
-
-    coin_id = coin["id"]
+    coin = get_market_coin(symbol)
 
     data = get_json(
-        COINGECKO + f"/coins/{coin_id}",
+        CG + f"/coins/{coin['id']}",
         {
             "localization": "false",
             "tickers": "false",
@@ -440,36 +617,42 @@ def fundamental_analysis(symbol):
     )
 
     market = data.get("market_data") or {}
-
-    circulating = market.get("circulating_supply")
-    total = market.get("total_supply")
-    maximum = market.get("max_supply")
+    community = data.get("community_data") or {}
+    developer = data.get("developer_data") or {}
 
     description = (
         data.get("description", {}).get("en", "")
     )
 
     description = re.sub(
-        r"<[^>]+>",
-        " ",
-        description
+        r"<[^>]+>", " ", description
     )
 
     description = html.unescape(description)
     description = re.sub(r"\s+", " ", description).strip()
 
+    links = data.get("links") or {}
+
     return {
         "name": data.get("name"),
         "symbol": data.get("symbol", "").upper(),
-        "rank": data.get("market_cap_rank"),
-        "market_cap": market.get("market_cap", {}).get("usd"),
-        "volume": market.get("total_volume", {}).get("usd"),
-        "change": market.get("price_change_percentage_24h"),
+        "rank": coin["rank"],
+        "market_cap": coin["market_cap"],
         "fdv": market.get("fully_diluted_valuation", {}).get("usd"),
-        "circulating": circulating,
-        "total": total,
-        "maximum": maximum,
-        "description": description[:1000]
+        "volume": coin["volume"],
+        "circulating": coin["circulating"],
+        "total": coin["total"],
+        "maximum": coin["maximum"],
+        "ath": coin["ath"],
+        "ath_change": coin["ath_change"],
+        "price": coin["price"],
+        "description": description[:800],
+        "twitter": links.get("twitter_screen_name"),
+        "reddit": links.get("subreddit_url"),
+        "github_stars": developer.get("stars"),
+        "github_forks": developer.get("forks"),
+        "twitter_followers": community.get("twitter_followers"),
+        "reddit_subscribers": community.get("reddit_subscribers")
     }
 
 
@@ -478,276 +661,135 @@ def format_fundamental(data):
         f"🔎 FUNDAMENTAL ANALYSIS\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"Project: {data['name']}\n"
-        f"Ticker: {data['symbol']}\n"
-        f"Market Cap Rank: #{data['rank'] or '-'}\n\n"
+        f"Symbol: {data['symbol']}\n"
+        f"Market Cap Rank: #{data['rank'] or 'N/A'}\n\n"
 
-        f"💰 MARKET DATA\n"
-        f"Market Cap: {money(data['market_cap'])}\n"
-        f"FDV: {money(data['fdv'])}\n"
-        f"Volume 24H: {money(data['volume'])}\n"
-        f"Perubahan 24H: "
-        f"{data['change'] if data['change'] is not None else 'N/A'}%\n\n"
+        f"💰 VALUATION\n"
+        f"Price: {money(data['price'])}\n"
+        f"Market Cap: {compact(data['market_cap'])}\n"
+        f"FDV: {compact(data['fdv'])}\n"
+        f"Volume 24H: {compact(data['volume'])}\n\n"
 
         f"🪙 TOKENOMICS\n"
-        f"Circulating Supply: {number(data['circulating'])}\n"
+        f"Circulating: {number(data['circulating'])}\n"
         f"Total Supply: {number(data['total'])}\n"
         f"Max Supply: {number(data['maximum'])}\n\n"
 
-        f"📖 DESKRIPSI PROYEK\n"
-        f"{data['description'] or 'Deskripsi tidak tersedia.'}\n\n"
+        f"📊 HISTORICAL VALUATION\n"
+        f"ATH: {money(data['ath'])}\n"
+        f"Distance from ATH: "
+        f"{data['ath_change'] if data['ath_change'] is not None else 'N/A'}%\n\n"
 
-        f"⚠️ Data bersumber dari CoinGecko. "
-        f"Market cap dan supply bukan penilaian "
-        f"otomatis bahwa token layak dibeli."
+        f"👥 COMMUNITY / DEVELOPMENT\n"
+        f"Twitter followers: {number(data['twitter_followers'])}\n"
+        f"Reddit subscribers: {number(data['reddit_subscribers'])}\n"
+        f"GitHub stars: {number(data['github_stars'])}\n"
+        f"GitHub forks: {number(data['github_forks'])}\n\n"
+
+        f"📖 PROJECT DESCRIPTION\n"
+        f"{data['description'] or 'Description unavailable.'}\n\n"
+
+        f"Source: CoinGecko\n"
+        f"⚠️ Community and GitHub data may be incomplete. "
+        f"Market data alone does not establish project quality."
     )
 
 
-# =====================================
-# TELEGRAM COMMANDS
-# =====================================
+# ==================================================
+# TOP MARKET
+# ==================================================
+
+def top_market():
+    data = get_json(
+        CG + "/coins/markets",
+        {
+            "vs_currency": "usd",
+            "order": "volume_desc",
+            "per_page": 10,
+            "page": 1,
+            "sparkline": "false"
+        }
+    )
+
+    output = "🔥 TOP 10 VOLUME CRYPTO\n━━━━━━━━━━━━━━━━━━\n\n"
+
+    for index, coin in enumerate(data, 1):
+        output += (
+            f"{index}. {coin['name']} ({coin['symbol'].upper()})\n"
+            f"Price: {money(coin['current_price'])}\n"
+            f"24H: {coin.get('price_change_percentage_24h') or 0:+.2f}%\n"
+            f"Volume: {compact(coin.get('total_volume'))}\n\n"
+        )
+
+    return output
+
+
+# ==================================================
+# BITCOIN DOMINANCE
+# ==================================================
+
+def btc_dominance():
+    data = get_json(CG + "/global")
+    global_data = data.get("data", {})
+
+    market_cap = global_data.get("total_market_cap", {})
+    percentages = global_data.get("market_cap_percentage", {})
+
+    btc = percentages.get("btc")
+    eth = percentages.get("eth")
+
+    return (
+        f"🌐 CRYPTO MARKET OVERVIEW\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"Total Market Cap: {compact(market_cap.get('usd'))}\n"
+        f"BTC Dominance: {btc:.2f}%\n"
+        f"ETH Dominance: {eth:.2f}%\n"
+        f"Active Cryptocurrencies: "
+        f"{number(global_data.get('active_cryptocurrencies'))}\n"
+        f"Markets: {number(global_data.get('markets'))}\n\n"
+        f"Source: CoinGecko"
+        if btc is not None and eth is not None
+        else "Data dominance belum tersedia."
+    )
+
+
+# ==================================================
+# TELEGRAM RESPONSE HELPERS
+# ==================================================
+
+def send_long(chat_id, text):
+    for i in range(0, len(text), 3900):
+        bot.send_message(
+            chat_id,
+            text[i:i + 3900]
+        )
+
+
+def typing(chat_id):
+    try:
+        bot.send_chat_action(chat_id, "typing")
+    except Exception:
+        pass
+
+
+def error_reply(message, error):
+    logger.exception("Command failed: %s", error)
+
+    bot.reply_to(
+        message,
+        "❌ Permintaan gagal.\n\n"
+        + str(error)[:700]
+    )
+
+
+# ==================================================
+# START AND HELP
+# ==================================================
 
 @bot.message_handler(commands=["start"])
 def start(message):
     text = (
-        "🤖 SAGENTDROP V5 AKTIF\n\n"
-        "Crypto Assistant dan Market Analyst.\n\n"
-        "/price BTC - Harga coin\n"
-        "/analyze BTC - Analisis teknikal\n"
-        "/fund BTC - Fundamental proyek\n"
-        "/top - Top volume USDT\n"
-        "/status - Status sistem\n"
-        "/help - Panduan\n\n"
-        "Contoh:\n"
-        "/analyze BTC\n"
-        "/fund ETH\n\n"
-        "Kamu juga bisa mengirim pesan biasa."
-    )
-
-    bot.reply_to(message, text)
-    save_chat(message.chat.id, "assistant", text)
-
-
-@bot.message_handler(commands=["help"])
-def help_command(message):
-    bot.reply_to(
-        message,
-        "📚 PANDUAN SAGENTDROP\n\n"
-        "/price BTC\n"
-        "/analyze BTC\n"
-        "/fund BTC\n"
-        "/top\n"
-        "/status\n\n"
-        "Market data: Binance\n"
-        "Fundamental: CoinGecko\n"
-        "API Key pribadi: Tidak diperlukan."
-    )
-
-
-@bot.message_handler(commands=["status"])
-def status_command(message):
-    try:
-        query("SELECT 1")
-
-        bot.reply_to(
-            message,
-            "🟢 SAGENTDROP ONLINE\n"
-            "Database: Terhubung\n"
-            "Binance: Siap diperiksa\n"
-            "CoinGecko: Siap diperiksa\n"
-            "Engine teknikal: Aktif\n"
-            "AI generatif: Belum terhubung"
-        )
-
-    except Exception as error:
-        bot.reply_to(
-            message,
-            f"❌ Database bermasalah: {str(error)[:300]}"
-        )
-
-
-@bot.message_handler(commands=["price"])
-def price_command(message):
-    parts = message.text.split()
-
-    if len(parts) != 2:
-        bot.reply_to(message, "Gunakan /price BTC")
-        return
-
-    try:
-        data = get_price(parts[1])
-
-        text = (
-            f"💰 {data['symbol']}\n\n"
-            f"Harga: {money(data['price'])}\n"
-            f"Perubahan 24H: {data['change']:+.2f}%\n"
-            f"High: {money(data['high'])}\n"
-            f"Low: {money(data['low'])}\n"
-            f"Volume: {data['volume']:,.2f}"
-        )
-
-        bot.reply_to(message, text)
-
-    except Exception as error:
-        bot.reply_to(message, f"❌ Gagal mengambil harga:\n{str(error)[:500]}")
-
-
-@bot.message_handler(commands=["analyze"])
-def analyze_command(message):
-    parts = message.text.split()
-
-    if len(parts) < 2:
-        bot.reply_to(message, "Gunakan /analyze BTC")
-        return
-
-    bot.send_chat_action(message.chat.id, "typing")
-
-    try:
-        data = analyze_market(parts[1])
-        text = format_analysis(data)
-
-        bot.reply_to(message, text)
-        save_chat(message.chat.id, "assistant", text)
-
-    except Exception as error:
-        bot.reply_to(
-            message,
-            f"❌ Analisis gagal:\n{str(error)[:700]}"
-        )
-
-
-@bot.message_handler(commands=["fund"])
-def fund_command(message):
-    parts = message.text.split()
-
-    if len(parts) < 2:
-        bot.reply_to(message, "Gunakan /fund BTC")
-        return
-
-    bot.send_chat_action(message.chat.id, "typing")
-
-    try:
-        data = fundamental_analysis(parts[1])
-        text = format_fundamental(data)
-
-        bot.reply_to(message, text)
-        save_chat(message.chat.id, "assistant", text)
-
-    except Exception as error:
-        bot.reply_to(
-            message,
-            f"❌ Fundamental gagal:\n{str(error)[:700]}"
-        )
-
-
-@bot.message_handler(commands=["top"])
-def top_command(message):
-    try:
-        coins = get_top()
-
-        output = "🔥 TOP 10 VOLUME USDT\n\n"
-
-        for i, coin in enumerate(coins, 1):
-            output += (
-                f"{i}. {coin['symbol']}\n"
-                f"Harga: ${float(coin['lastPrice']):,.6f}\n"
-                f"24H: {float(coin['priceChangePercent']):+.2f}%\n"
-                f"Volume: ${float(coin['quoteVolume']):,.0f}\n\n"
-            )
-
-        bot.reply_to(message, output[:4000])
-
-    except Exception as error:
-        bot.reply_to(
-            message,
-            f"❌ Gagal mengambil market: {str(error)[:500]}"
-        )
-
-
-# =====================================
-# NORMAL CONVERSATION
-# =====================================
-
-@bot.message_handler(
-    content_types=["text"],
-    func=lambda m: not m.text.startswith("/")
-)
-def normal_chat(message):
-    text = message.text.strip()
-    lower = text.lower()
-
-    save_chat(message.chat.id, "user", text)
-
-    if any(x in lower for x in [
-        "halo", "hai", "hello", "hi", "pagi",
-        "siang", "sore", "malam"
-    ]):
-        answer = (
-            "Halo! Saya Sagentdrop.\n\n"
-            "Saya siap menemani percakapan dan "
-            "membantu analisis market crypto.\n\n"
-            "Coba /help untuk melihat kemampuan saya."
-        )
-
-    elif any(x in lower for x in [
-        "terima kasih", "makasih", "thanks"
-    ]):
-        answer = "Sama-sama! Ada hal lain yang ingin kamu bahas?"
-
-    elif any(x in lower for x in [
-        "siapa kamu", "kamu siapa"
-    ]):
-        answer = (
-            "Saya Sagentdrop, Crypto Assistant "
-            "yang membantu membaca data market, "
-            "analisis teknikal, dan fundamental."
-        )
-
-    elif any(x in lower for x in [
-        "analisis", "analisa", "harga", "chart",
-        "market", "bitcoin", "btc", "ethereum", "eth"
-    ]):
-        answer = (
-            "Saya bisa membantu analisis market.\n\n"
-            "Gunakan:\n"
-            "/price BTC\n"
-            "/analyze BTC\n"
-            "/fund BTC\n\n"
-            "Kirim simbol coin yang ingin dianalisis."
-        )
-
-    else:
-        answer = (
-            "Pesan kamu sudah saya terima.\n\n"
-            "Saat ini mode percakapan saya masih "
-            "berbasis aturan, belum menggunakan "
-            "model AI generatif seperti ChatGPT.\n\n"
-            "Namun saya bisa membantu membaca "
-            "data dan menganalisis market crypto.\n\n"
-            "Ketik /help untuk melihat perintah."
-        )
-
-    save_chat(message.chat.id, "assistant", answer)
-    bot.reply_to(message, answer)
-
-
-# =====================================
-# START SYSTEM
-# =====================================
-
-if __name__ == "__main__":
-    init_db()
-
-    print("SAGENTDROP V5 STARTED")
-
-    while True:
-        try:
-            bot.infinity_polling(
-                timeout=30,
-                long_polling_timeout=30,
-                skip_pending=True
-            )
-
-        except Exception as error:
-            print("BOT ERROR:", error)
-            time.sleep(5)
-    
+        "🤖 SAGENTDROP V6 AKTIF\n\n"
+        "Crypto Market Analyst.\n\n"
+        "COMMANDS:\n"
+        "
