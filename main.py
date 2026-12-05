@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 from datetime import datetime, timezone
 
 import telebot
-
+import psycopg2
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 if not TOKEN:
     raise RuntimeError("TELEGRAM_BOT_TOKEN belum diatur di Railway Variables.")
@@ -17,7 +17,32 @@ TASKS = {}
 NEXT_ID = 1
 MAX_URL_LENGTH = 2000
 MAX_LINKS_PER_MESSAGE = 10
+def init_db():
+    database_url = os.getenv("DATABASE_URL")
 
+    if not database_url:
+        raise RuntimeError("DATABASE_URL belum diatur.")
+
+    conn = psycopg2.connect(
+        database_url,
+        sslmode="require"
+    )
+
+    cur = conn.cursor()
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS airdrop_tasks (
+            id SERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL,
+            url TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        )
+    """)
+
+    conn.commit()
+    cur.close()
+    conn.close()
 
 def extract_links(text):
     """Mencari URL di mana pun dalam pesan."""
@@ -198,7 +223,7 @@ def fallback(message):
         "Kirim link airdrop lengkap atau gunakan /help."
     )
 
-
+init_db()
 print("Surya Airdrop Agent berjalan...")
 
 bot.infinity_polling(
